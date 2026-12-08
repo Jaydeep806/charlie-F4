@@ -1,0 +1,691 @@
+import { Buffer } from 'buffer';
+import { Platform } from 'react-native';
+import {
+  BleError,
+  BleErrorCode,
+  BleManager,
+  Characteristic,
+  ConnectionPriority,
+  Device,
+  ScanMode,
+  State,
+  Subscription,
+} from 'react-native-ble-plx';
+import { BLE_CONFIG } from '../constants/ble';
+import { useClusterStore } from '../store/useClusterStore';
+import { NavCommand, ScannedDevice, TelemetryData } from '../types/cluster';
+import { formatNavPayload } from './mapUtils';
+import { requestBlePermissions } from './permissions';
+
+// Singleton BleManager instantiated once outside React components
+const bleManager = new BleManager();
+
+const SCAN_FLUSH_INTERVAL_MS = 300;
+const CONNECT_TIMEOUT_MS = 10000;
+const MTU_TIMEOUT_MS = 3000;
+const SCAN_TO_CONNECT_SETTLE_MS = 180;
+
+let activeDevice: Device | null = null;
+let currentNegotiatedMtu = 23;
+let telemetrySubscription: Subscription | null = null;
+let disconnectSubscription: Subscription | null = null;
+let stateSubscription: Subscription | null = null;
+let scanTimeoutHandle: ReturnType<typeof setTimeout> | null = null;
+let scanFlushHandle: ReturnType<typeof setInterval> | null = null;
+
+let isScanningActive = false;
+let scanEpoch = 0;
+let connectEpoch = 0;
+let scanDirty = false;
+const scanBuffer = new Map<string, ScannedDevice>();
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function withTimeout<T>(
+  promise: Promise<T>,
+  ms: number,
+  label: string
+): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error(`${label} timed out after ${ms}ms`));
+    }, ms);
+    promise.then(
+      (val) => {
+        clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
+
+function clearScanTimers() {
+  if (scanTimeoutHandle) {
+    clearTimeout(scanTimeoutHandle);
+    scanTimeoutHandle = null;
+  }
+  if (scanFlushHandle) {
+    clearInterval(scanFlushHandle);
+    scanFlushHandle = null;
+  }
+}
+
+function flushScanBuffer() {
+  if (!scanDirty) {
+    return;
+  }
+  scanDirty = false;
+  useClusterStore
+    .getState()
+    .setScannedDevices(Array.from(scanBuffer.values()));
+}
+
+function cleanupSubscriptions() {
+  if (telemetrySubscription) {
+    telemetrySubscription.remove();
+    telemetrySubscription = null;
+  }
+  if (disconnectSubscription) {
+    disconnectSubscription.remove();
+    disconnectSubscription = null;
+  }
+}
+
+function formatScanError(error: BleError): string {
+  const msg = error.message ?? '';
+  if (
+    error.errorCode === BleErrorCode.LocationServicesDisabled ||
+    msg.toLowerCase().includes('location services are disabled')
+  ) {
+    return 'Location (GPS) is turned off. Enable Location in Android Quick Settings to scan for BLE devices.';
+  }
+  if (error.errorCode === BleErrorCode.BluetoothPoweredOff) {
+    return 'Bluetooth is turned off. Enable Bluetooth and tap Rescan.';
+  }
+  if (error.errorCode === BleErrorCode.BluetoothUnauthorized) {
+    return 'Bluetooth scan permission denied. Allow Nearby Devices & Location in App Settings.';
+  }
+  return `BLE scan error: ${msg}`;
+}
+
+function parseTelemetryPayload(
+  rawJson: string
+): Omit<TelemetryData, 'lastUpdated'> | null {
+  try {
+    // Strip trailing NUL bytes often emitted by C/ESP32 char arrays
+    const cleaned = rawJson.replace(/\0/g, '').trim();
+    if (!cleaned) {
+      return null;
+    }
+    const parsed = JSON.parse(cleaned) as Record<string, unknown>;
+    if (typeof parsed !== 'object' || parsed === null) {
+      return null;
+    }
+
+    const fuel =
+      typeof parsed.fuel === 'number' && Number.isFinite(parsed.fuel)
+        ? Math.max(0, Math.min(100, Math.round(parsed.fuel)))
+        : 0;
+    const batt =
+      typeof parsed.batt === 'number' && Number.isFinite(parsed.batt)
+        ? Number(parsed.batt.toFixed(2))
+        : 0;
+    const battPct =
+      typeof parsed.battPct === 'number' && Number.isFinite(parsed.battPct)
+        ? Math.max(0, Math.min(100, Math.round(parsed.battPct)))
+        : 0;
+    const lean =
+      typeof parsed.lean === 'number' && Number.isFinite(parsed.lean)
+        ? Math.max(-90, Math.min(90, Math.round(parsed.lean)))
+        : 0;
+    const crash: 0 | 1 = parsed.crash === 1 ? 1 : 0;
+
+    const rawSpeed = parsed.speed ?? parsed.spd ?? parsed.kmh ?? parsed.vel;
+    let speed: number | null = null;
+    if (typeof rawSpeed === 'number' && Number.isFinite(rawSpeed)) {
+      speed = Math.max(0, Math.round(rawSpeed));
+    } else if (typeof rawSpeed === 'string' && rawSpeed.trim() !== '') {
+      const numericSpeed = Number(rawSpeed.trim());
+      if (Number.isFinite(numericSpeed)) {
+        speed = Math.max(0, Math.round(numericSpeed));
+      }
+    }
+
+    return { fuel, batt, battPct, lean, crash, speed };
+  } catch {
+    return null;
+  }
+}
+
+function handleTelemetryNotification(
+  error: BleError | null,
+  characteristic: Characteristic | null
+) {
+  const store = useClusterStore.getState();
+
+  if (error) {
+    // Ignore benign cancellation errors triggered during manual disconnect
+    if (store.connectionStatus === 'connected') {
+      store.appendLog('ERR', `Telemetry notify error: ${error.message}`);
+    }
+    return;
+  }
+
+  if (!characteristic?.value) {
+    return;
+  }
+
+  let decoded = '';
+  try {
+    decoded = Buffer.from(characteristic.value, 'base64').toString('utf-8');
+  } catch (err) {
+    store.appendLog(
+      'ERR',
+      `Base64 decode failed: ${err instanceof Error ? err.message : String(err)}`
+    );
+    return;
+  }
+
+  const telemetry = parseTelemetryPayload(decoded);
+  if (!telemetry) {
+    store.appendLog('ERR', `Malformed telemetry JSON: ${decoded}`);
+    return;
+  }
+
+  store.updateTelemetry(telemetry);
+  store.appendLog('RX', decoded.replace(/\0/g, '').trim());
+}
+
+async function verifyClusterCharacteristics(device: Device): Promise<boolean> {
+  const services = await device.services();
+  const targetService = services.find(
+    (s) => s.uuid.toLowerCase() === BLE_CONFIG.SERVICE_UUID.toLowerCase()
+  );
+  if (!targetService) {
+    return false;
+  }
+  const chars = await targetService.characteristics();
+  const hasNav = chars.some(
+    (c) => c.uuid.toLowerCase() === BLE_CONFIG.NAV_CHAR_UUID.toLowerCase()
+  );
+  const hasTelem = chars.some(
+    (c) => c.uuid.toLowerCase() === BLE_CONFIG.TELEM_CHAR_UUID.toLowerCase()
+  );
+  return hasNav && hasTelem;
+}
+
+export const bleService = {
+  initBluetoothStateListener(): () => void {
+    if (stateSubscription) {
+      stateSubscription.remove();
+    }
+    stateSubscription = bleManager.onStateChange((state) => {
+      const store = useClusterStore.getState();
+      const isPoweredOn = state === State.PoweredOn;
+      store.setBluetoothDisabledPrompt(!isPoweredOn);
+      if (!isPoweredOn && store.connectionStatus !== 'disconnected') {
+        store.appendLog('ERR', `Bluetooth adapter state changed: ${state}`);
+        bleService.stopScan();
+        cleanupSubscriptions();
+        activeDevice = null;
+        store.resetOnDisconnect();
+      }
+    }, true);
+
+    return () => {
+      if (stateSubscription) {
+        stateSubscription.remove();
+        stateSubscription = null;
+      }
+    };
+  },
+
+  async ensureBluetoothReady(): Promise<{ ok: boolean; reason?: string }> {
+    const store = useClusterStore.getState();
+
+    const permResult = await requestBlePermissions();
+    if (!permResult.granted) {
+      const msg = `Missing permissions: ${permResult.deniedPermissions.join(', ')}`;
+      store.appendLog('ERR', msg);
+      return {
+        ok: false,
+        reason: 'Bluetooth and Location permissions are required.',
+      };
+    }
+
+    const adapterState = await bleManager.state();
+    if (adapterState !== State.PoweredOn) {
+      store.setBluetoothDisabledPrompt(true);
+      store.appendLog('ERR', `Bluetooth not powered on (state: ${adapterState})`);
+      return { ok: false, reason: 'Please enable Bluetooth on your phone.' };
+    }
+
+    store.setBluetoothDisabledPrompt(false);
+    return { ok: true };
+  },
+
+  async startScan(): Promise<{ ok: boolean; reason?: string }> {
+    const store = useClusterStore.getState();
+    const myEpoch = ++scanEpoch;
+
+    this.stopScanInternal(false);
+    store.setScanError(null);
+
+    const ready = await this.ensureBluetoothReady();
+    // Abort if user tapped Stop or Close while permissions/state were resolving
+    if (myEpoch !== scanEpoch) {
+      return { ok: false };
+    }
+    if (!ready.ok) {
+      store.setScanError(ready.reason ?? 'Bluetooth is not ready.');
+      return ready;
+    }
+
+    scanBuffer.clear();
+    scanDirty = false;
+    isScanningActive = true;
+
+    store.clearScannedDevices();
+    store.setConnectionStatus('scanning');
+    store.appendLog('INFO', 'Scanning for BLE peripherals (10s timeout)...');
+
+    // Batch UI updates every 300ms so high BLE advertisement density never lags the JS thread
+    scanFlushHandle = setInterval(() => {
+      flushScanBuffer();
+    }, SCAN_FLUSH_INTERVAL_MS);
+
+    bleManager.startDeviceScan(
+      null,
+      {
+        allowDuplicates: false,
+        scanMode: ScanMode.LowLatency,
+      },
+      (error, device) => {
+        if (!isScanningActive || myEpoch !== scanEpoch) {
+          return;
+        }
+
+        if (error) {
+          const formatted = formatScanError(error);
+          const currentStore = useClusterStore.getState();
+          currentStore.setScanError(formatted);
+          currentStore.appendLog('ERR', formatted);
+          this.stopScan();
+          return;
+        }
+
+        if (!device) {
+          return;
+        }
+
+        const name = device.name ?? device.localName ?? null;
+        const rssi = device.rssi ?? null;
+        const prev = scanBuffer.get(device.id);
+
+        if (!prev) {
+          scanBuffer.set(device.id, { id: device.id, name, rssi });
+          scanDirty = true;
+          // Immediately surface VisteonCluster as soon as it is spotted
+          if ((name ?? '').toLowerCase().includes('visteon')) {
+            flushScanBuffer();
+          }
+          return;
+        }
+
+        const resolvedName = name ?? prev.name;
+        const nameDiscovered = resolvedName !== prev.name;
+        const rssiShifted =
+          rssi !== null &&
+          (prev.rssi === null || Math.abs(rssi - prev.rssi) >= 6);
+
+        if (nameDiscovered || rssiShifted) {
+          scanBuffer.set(device.id, {
+            id: device.id,
+            name: resolvedName,
+            rssi: rssi ?? prev.rssi,
+          });
+          scanDirty = true;
+          if (
+            nameDiscovered &&
+            (resolvedName ?? '').toLowerCase().includes('visteon')
+          ) {
+            flushScanBuffer();
+          }
+        }
+      }
+    );
+
+    scanTimeoutHandle = setTimeout(() => {
+      if (isScanningActive && myEpoch === scanEpoch) {
+        flushScanBuffer();
+        this.stopScan();
+        useClusterStore
+          .getState()
+          .appendLog('INFO', 'BLE scan stopped (10s timeout).');
+      }
+    }, BLE_CONFIG.SCAN_TIMEOUT_MS);
+
+    return { ok: true };
+  },
+
+  stopScanInternal(incrementEpoch: boolean) {
+    if (incrementEpoch) {
+      scanEpoch += 1;
+    }
+    isScanningActive = false;
+    clearScanTimers();
+    try {
+      bleManager.stopDeviceScan();
+    } catch {
+      // Ignore stopDeviceScan errors if adapter is off
+    }
+    flushScanBuffer();
+
+    const store = useClusterStore.getState();
+    if (store.connectionStatus === 'scanning') {
+      store.setConnectionStatus('disconnected');
+    }
+  },
+
+  stopScan() {
+    const wasScanning =
+      isScanningActive ||
+      useClusterStore.getState().connectionStatus === 'scanning';
+    this.stopScanInternal(true);
+    if (wasScanning) {
+      useClusterStore.getState().appendLog('INFO', 'BLE scan stopped.');
+    }
+  },
+
+  cancelPendingConnection() {
+    connectEpoch += 1;
+    const store = useClusterStore.getState();
+    if (store.connectionStatus === 'connecting') {
+      if (activeDevice) {
+        const target = activeDevice;
+        activeDevice = null;
+        void target.cancelConnection().catch(() => {});
+      }
+      cleanupSubscriptions();
+      store.resetOnDisconnect();
+      store.appendLog('INFO', 'Connection attempt cancelled.');
+    }
+  },
+
+  async connectToDevice(
+    deviceId: string
+  ): Promise<{ ok: boolean; error?: string }> {
+    const store = useClusterStore.getState();
+    const myConnectEpoch = ++connectEpoch;
+
+    const wasScanning = isScanningActive;
+    this.stopScanInternal(true);
+    cleanupSubscriptions();
+
+    if (activeDevice) {
+      try {
+        await activeDevice.cancelConnection();
+      } catch {
+        // Ignore stale disconnect errors
+      }
+      activeDevice = null;
+    }
+
+    store.setConnectionStatus('connecting');
+    store.appendLog('INFO', `Connecting to ${deviceId}...`);
+
+    // Allow Android BLE stack to finish tearing down LE scan before GATT connect (prevents GATT 133)
+    if (wasScanning) {
+      await delay(SCAN_TO_CONNECT_SETTLE_MS);
+    }
+
+    if (myConnectEpoch !== connectEpoch) {
+      return { ok: false, error: 'Connection cancelled.' };
+    }
+
+    let device: Device | null = null;
+    let lastError: unknown = null;
+
+    // Try up to 2 times to ride over transient Android GATT 133 errors
+    for (let attempt = 1; attempt <= 2; attempt += 1) {
+      if (myConnectEpoch !== connectEpoch) {
+        return { ok: false, error: 'Connection cancelled.' };
+      }
+
+      try {
+        device = await bleManager.connectToDevice(deviceId, {
+          autoConnect: false,
+          timeout: CONNECT_TIMEOUT_MS,
+          refreshGatt: Platform.OS === 'android' ? 'OnConnected' : undefined,
+        });
+        break;
+      } catch (err) {
+        lastError = err;
+        try {
+          await bleManager.cancelDeviceConnection(deviceId);
+        } catch {
+          // Ignore cleanup failure
+        }
+        if (attempt === 1) {
+          store.appendLog('INFO', 'Retrying GATT connection...');
+          await delay(350);
+        }
+      }
+    }
+
+    if (!device) {
+      if (myConnectEpoch === connectEpoch) {
+        store.resetOnDisconnect();
+      }
+      const message =
+        lastError instanceof Error ? lastError.message : String(lastError);
+      store.appendLog('ERR', `Connection failed: ${message}`);
+      return { ok: false, error: message };
+    }
+
+    if (myConnectEpoch !== connectEpoch) {
+      void device.cancelConnection().catch(() => {});
+      return { ok: false, error: 'Connection cancelled.' };
+    }
+
+    activeDevice = device;
+
+    try {
+      // Register disconnect listener immediately so hardware power-cycling is handled cleanly
+      disconnectSubscription = device.onDisconnected(
+        (disconnectError, disconnectedDevice) => {
+          const currentStore = useClusterStore.getState();
+          cleanupSubscriptions();
+          activeDevice = null;
+          const name =
+            disconnectedDevice?.name ?? disconnectedDevice?.id ?? 'device';
+          if (disconnectError) {
+            currentStore.appendLog(
+              'ERR',
+              `Disconnected from ${name}: ${disconnectError.message}`
+            );
+          } else {
+            currentStore.appendLog('INFO', `Disconnected from ${name}.`);
+          }
+          currentStore.resetOnDisconnect();
+        }
+      );
+
+      let negotiatedMtu: number | null = null;
+      currentNegotiatedMtu = 23;
+      if (Platform.OS === 'android') {
+        try {
+          const mtuDevice = await withTimeout(
+            device.requestMTU(BLE_CONFIG.MTU_SIZE),
+            MTU_TIMEOUT_MS,
+            'MTU request'
+          );
+          negotiatedMtu = mtuDevice.mtu ?? BLE_CONFIG.MTU_SIZE;
+          currentNegotiatedMtu = negotiatedMtu;
+          store.appendLog('INFO', `Negotiated MTU: ${negotiatedMtu}`);
+        } catch (mtuErr) {
+          store.appendLog(
+            'ERR',
+            `MTU request warning: ${
+              mtuErr instanceof Error ? mtuErr.message : String(mtuErr)
+            }`
+          );
+        }
+      }
+
+      if (myConnectEpoch !== connectEpoch) {
+        void device.cancelConnection().catch(() => {});
+        return { ok: false, error: 'Connection cancelled.' };
+      }
+
+      const discoveredDevice =
+        await device.discoverAllServicesAndCharacteristics();
+      activeDevice = discoveredDevice;
+
+      const hasClusterService =
+        await verifyClusterCharacteristics(discoveredDevice);
+      if (!hasClusterService) {
+        const msg =
+          'Selected device does not expose the VisteonCluster BLE service/characteristics.';
+        store.appendLog('ERR', msg);
+        cleanupSubscriptions();
+        activeDevice = null;
+        await discoveredDevice.cancelConnection().catch(() => {});
+        store.resetOnDisconnect();
+        return { ok: false, error: msg };
+      }
+
+      if (Platform.OS === 'android') {
+        try {
+          await discoveredDevice.requestConnectionPriority(
+            ConnectionPriority.High
+          );
+        } catch {
+          // Non-fatal on devices that ignore connection priority requests
+        }
+      }
+
+      const deviceName =
+        discoveredDevice.name ??
+        discoveredDevice.localName ??
+        BLE_CONFIG.TARGET_DEVICE_NAME;
+
+      store.setConnectedDevice({
+        id: discoveredDevice.id,
+        name: deviceName,
+        mtu: negotiatedMtu,
+      });
+      store.setConnectionStatus('connected');
+      store.appendLog(
+        'INFO',
+        `Connected to ${deviceName} (${discoveredDevice.id})`
+      );
+
+      telemetrySubscription = discoveredDevice.monitorCharacteristicForService(
+        BLE_CONFIG.SERVICE_UUID,
+        BLE_CONFIG.TELEM_CHAR_UUID,
+        handleTelemetryNotification
+      );
+      store.appendLog('INFO', 'Subscribed to telemetry notifications (1 Hz).');
+
+      return { ok: true };
+    } catch (err) {
+      cleanupSubscriptions();
+      if (activeDevice) {
+        await activeDevice.cancelConnection().catch(() => {});
+        activeDevice = null;
+      }
+      store.resetOnDisconnect();
+      const message = err instanceof Error ? err.message : String(err);
+      store.appendLog('ERR', `Connection setup failed: ${message}`);
+      return { ok: false, error: message };
+    }
+  },
+
+  async disconnect() {
+    connectEpoch += 1;
+    const store = useClusterStore.getState();
+    this.stopScanInternal(true);
+    cleanupSubscriptions();
+
+    if (activeDevice) {
+      const target = activeDevice;
+      activeDevice = null;
+      try {
+        await target.cancelConnection();
+      } catch (err) {
+        store.appendLog(
+          'ERR',
+          `Disconnect error: ${err instanceof Error ? err.message : String(err)}`
+        );
+      }
+    }
+
+    store.resetOnDisconnect();
+    store.appendLog('INFO', 'Disconnected by user.');
+  },
+
+  async sendNavCommand(command: NavCommand): Promise<boolean> {
+    const store = useClusterStore.getState();
+    const { payload, normalized } = formatNavPayload(command);
+
+    if (store.connectionStatus !== 'connected' || !activeDevice) {
+      store.appendLog('ERR', `Write blocked (not connected): ${payload}`);
+      return false;
+    }
+
+    const payloadBytes = Buffer.byteLength(payload, 'utf-8');
+    const base64Payload = Buffer.from(payload, 'utf-8').toString('base64');
+    const needsLongWrite = payloadBytes > Math.max(20, currentNegotiatedMtu - 3);
+
+    try {
+      if (needsLongWrite) {
+        await activeDevice.writeCharacteristicWithResponseForService(
+          BLE_CONFIG.SERVICE_UUID,
+          BLE_CONFIG.NAV_CHAR_UUID,
+          base64Payload
+        );
+      } else {
+        await activeDevice.writeCharacteristicWithoutResponseForService(
+          BLE_CONFIG.SERVICE_UUID,
+          BLE_CONFIG.NAV_CHAR_UUID,
+          base64Payload
+        );
+      }
+    } catch {
+      try {
+        if (needsLongWrite) {
+          await activeDevice.writeCharacteristicWithoutResponseForService(
+            BLE_CONFIG.SERVICE_UUID,
+            BLE_CONFIG.NAV_CHAR_UUID,
+            base64Payload
+          );
+        } else {
+          await activeDevice.writeCharacteristicWithResponseForService(
+            BLE_CONFIG.SERVICE_UUID,
+            BLE_CONFIG.NAV_CHAR_UUID,
+            base64Payload
+          );
+        }
+      } catch (writeErr) {
+        store.appendLog(
+          'ERR',
+          `BLE write failed: ${
+            writeErr instanceof Error ? writeErr.message : String(writeErr)
+          }`
+        );
+        return false;
+      }
+    }
+
+    store.setActiveNav(normalized);
+    store.appendLog('TX', payload);
+    return true;
+  },
+};
