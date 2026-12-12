@@ -63,8 +63,8 @@ const float CHG_RISE_V = 0.15f;
 const float CHG_FALL_MARGIN_V = 0.05f;
 const unsigned long CHG_ANIM_MS = 250;
 
-const float CRASH_LEAN_DEG = 55.0f;
-const float CRASH_HOLD_LEAN_DEG = 45.0f;
+const float CRASH_LEAN_DEG = 45.0f;
+const float CRASH_HOLD_LEAN_DEG = 40.0f;
 const float CRASH_G_THRESHOLD = 2.8f;
 const int   CRASH_CONFIRM_SAMPLES = 5;
 const unsigned long CRASH_VERIFY_MS = 5000;
@@ -147,6 +147,8 @@ bool mpuReady = false;
 volatile uint8_t crashState = CRASH_NONE;
 volatile bool crashAlert = false;
 volatile int crashCountdownSec = 0;
+volatile int crashVerifySec = 0;
+volatile bool pendingVerifyBeep = false;
 volatile bool pendingCrashAck = false;
 volatile bool pendingCrashTest = false;
 unsigned long crashVerifyStartMs = 0;
@@ -156,6 +158,7 @@ unsigned long crashCountdownStartMs = 0;
 unsigned long lastCrashBeepMs = 0;
 int prevRenderedCrashSec = -1;
 uint8_t prevRenderedCrashState = 255;
+uint8_t prevCrashStateLoop = CRASH_NONE;
 
 int speedLimitKmh = 80;
 volatile int pendingSpeedLimit = -1;
@@ -352,6 +355,7 @@ void resetCrashState() {
   crashState = CRASH_NONE;
   crashAlert = false;
   crashCountdownSec = 0;
+  crashVerifySec = 0;
   crashCount = 0;
   crashVerifyStartMs = 0;
   crashVerifyStillStartMs = 0;
@@ -360,6 +364,7 @@ void resetCrashState() {
   portEXIT_CRITICAL(&crashMux);
   prevRenderedCrashSec = -1;
   prevRenderedCrashState = 255;
+  navDirty = true;
   staticUiDrawn = false;
 }
 
@@ -852,49 +857,63 @@ void updateSpeed(float dt) {
     float aFwd = lin[0]*fwdVec[0] + lin[1]*fwdVec[1] + lin[2]*fwdVec[2];
 
     unsigned long nowMs = millis();
+    float tiltDeg = max(fabsf(leanAngle), fabsf(pitchAngle));
     portENTER_CRITICAL(&crashMux);
     uint8_t curCrashState = crashState;
     if (curCrashState == CRASH_NONE) {
-      if (fabsf(leanAngle) > CRASH_LEAN_DEG || aMag > CRASH_G_THRESHOLD) crashCount++;
+      if (tiltDeg >= CRASH_LEAN_DEG || aMag > CRASH_G_THRESHOLD) crashCount++;
       else crashCount = 0;
       if (crashCount >= CRASH_CONFIRM_SAMPLES) {
         crashState = CRASH_VERIFY;
         crashVerifyStartMs = nowMs;
-        crashVerifyStillStartMs = 0;
+        crashVerifyStillStartMs = nowMs;
         crashUprightStartMs = 0;
+        crashVerifySec = 5;
+        pendingVerifyBeep = true;
+        navDirty = true;
       }
     } else if (curCrashState == CRASH_VERIFY) {
-      bool sideAndStill = (fabsf(leanAngle) > CRASH_HOLD_LEAN_DEG) &&
-                          (stillNow || (wMag < 0.25f && currentSpeed < 5));
-      if (sideAndStill) {
+      bool tiltedAndSlow = (tiltDeg >= CRASH_HOLD_LEAN_DEG) && (currentSpeed < 5);
+      if (tiltedAndSlow) {
         crashUprightStartMs = 0;
-        if (crashVerifyStillStartMs == 0) crashVerifyStillStartMs = nowMs;
-        if (nowMs - crashVerifyStillStartMs >= CRASH_VERIFY_MS) {
-          crashState = CRASH_COUNTDOWN;
-          crashAlert = true;
-          crashCountdownStartMs = nowMs;
-          crashCountdownSec = 15;
-          staticUiDrawn = false;
+        if (stillNow || wMag < 0.8f) {
+          if (crashVerifyStillStartMs == 0) crashVerifyStillStartMs = nowMs;
+          unsigned long heldMs = nowMs - crashVerifyStillStartMs;
+          int remSec = constrain((int)((CRASH_VERIFY_MS - min(heldMs, CRASH_VERIFY_MS) + 999) / 1000), 1, 5);
+          if (remSec != crashVerifySec) {
+            crashVerifySec = remSec;
+            navDirty = true;
+          }
+          if (heldMs >= CRASH_VERIFY_MS) {
+            crashState = CRASH_COUNTDOWN;
+            crashAlert = true;
+            crashVerifySec = 0;
+            crashCountdownStartMs = nowMs;
+            crashCountdownSec = 15;
+            staticUiDrawn = false;
+          }
         }
       } else {
-        crashVerifyStillStartMs = 0;
-        if (fabsf(leanAngle) <= CRASH_HOLD_LEAN_DEG && aMag < 1.8f) {
-          if (crashUprightStartMs == 0) crashUprightStartMs = nowMs;
-          if (nowMs - crashUprightStartMs >= 1500) {
-            crashState = CRASH_NONE;
-            crashCount = 0;
-            crashVerifyStartMs = 0;
-            crashUprightStartMs = 0;
-          }
-        } else {
-          crashUprightStartMs = 0;
+        if (crashUprightStartMs == 0) crashUprightStartMs = nowMs;
+        if (nowMs - crashUprightStartMs >= 400) {
+          crashVerifyStillStartMs = 0;
         }
-        if (crashState == CRASH_VERIFY && (nowMs - crashVerifyStartMs >= 12000)) {
+        if (nowMs - crashUprightStartMs >= 1000) {
           crashState = CRASH_NONE;
+          crashVerifySec = 0;
           crashCount = 0;
           crashVerifyStartMs = 0;
           crashUprightStartMs = 0;
+          navDirty = true;
         }
+      }
+      if (crashState == CRASH_VERIFY && (nowMs - crashVerifyStartMs >= 12000)) {
+        crashState = CRASH_NONE;
+        crashVerifySec = 0;
+        crashCount = 0;
+        crashVerifyStartMs = 0;
+        crashUprightStartMs = 0;
+        navDirty = true;
       }
     }
     portEXIT_CRITICAL(&crashMux);
@@ -1622,6 +1641,17 @@ void drawDialFrame() {
 }
 
 void drawBottomNavCard() {
+  if (crashState == CRASH_VERIFY) {
+    int deg = (int)roundf(max(fabsf(leanAngle), fabsf(pitchAngle)));
+    tft.fillRoundRect(140, 246, 200, 68, 10, 0x3180);
+    tft.drawRoundRect(140, 246, 200, 68, 10, TFT_YELLOW);
+    tft.setTextDatum(MC_DATUM);
+    tft.setTextColor(TFT_YELLOW, 0x3180);
+    tft.drawString("TILT " + String(deg) + " DEG!", 240, 266, 2);
+    tft.setTextColor(TFT_WHITE, 0x3180);
+    tft.drawString("ALERT IN " + String(crashVerifySec) + "s...", 240, 292, 2);
+    return;
+  }
   if (millis() < alertBannerUntilMs && activeAlertBanner.length() > 0) {
     tft.fillRoundRect(140, 246, 200, 68, 10, 0x4000);
     tft.drawRoundRect(140, 246, 200, 68, 10, TFT_RED);
@@ -2385,6 +2415,17 @@ void loop() {
     prevOverspeed = false;
     triggerBeep(60);
   }
+
+  if (pendingVerifyBeep) {
+    pendingVerifyBeep = false;
+    triggerBeep(80);
+  }
+
+  if (prevCrashStateLoop == CRASH_VERIFY && crashState == CRASH_NONE) {
+    navDirty = true;
+    staticUiDrawn = false;
+  }
+  prevCrashStateLoop = crashState;
 
   if (pendingCrashAck) {
     pendingCrashAck = false;
