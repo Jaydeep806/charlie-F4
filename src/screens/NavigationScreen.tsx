@@ -118,6 +118,8 @@ export const NavigationScreen: React.FC = () => {
   } | null>(null);
   const lastTxTimeRef = useRef<number>(0);
   const lastTxDistRef = useRef<number | null>(null);
+  const lastTxStepRef = useRef<number>(-1);
+  const lastTxPayloadRef = useRef<string | null>(null);
   const osrmStepsRef = useRef<OsrmRouteStep[]>([]);
   const osrmGeometryRef = useRef<Array<[number, number]>>([]);
   const osrmIndexRef = useRef<number>(0);
@@ -165,15 +167,8 @@ export const NavigationScreen: React.FC = () => {
         demoTimerRef.current = null;
       }
       setDemoRunning(false);
-      if (
-        clearCluster &&
-        useClusterStore.getState().connectionStatus === 'connected'
-      ) {
-        void bleService.sendNavCommand({
-          direction: 'READY',
-          distance: '--',
-          street: 'Standby',
-        });
+      if (clearCluster) {
+        void bleService.clearNavigation('Standby');
       }
     },
     [setDemoRunning]
@@ -199,6 +194,8 @@ export const NavigationScreen: React.FC = () => {
       latestCoordsRef.current = null;
       lastTxTimeRef.current = 0;
       lastTxDistRef.current = null;
+      lastTxStepRef.current = -1;
+      lastTxPayloadRef.current = null;
 
       setIsGpsNavActive(false);
       setIsAcquiringGps(false);
@@ -209,13 +206,7 @@ export const NavigationScreen: React.FC = () => {
       if (clearCluster) {
         setGpsStatusText('Stopped • Sent READY|--|Standby');
         appendLog('INFO', 'GPS navigation stopped by user.');
-        if (useClusterStore.getState().connectionStatus === 'connected') {
-          void bleService.sendNavCommand({
-            direction: 'READY',
-            distance: '--',
-            street: 'Standby',
-          });
-        }
+        void bleService.clearNavigation('Standby');
       }
     },
     [appendLog]
@@ -298,7 +289,10 @@ export const NavigationScreen: React.FC = () => {
 
   const pushCurrentGpsManeuver = useCallback(
     (force = false) => {
-      if (!isGpsNavActiveRef.current) {
+      if (
+        !isGpsNavActiveRef.current ||
+        useClusterStore.getState().connectionStatus !== 'connected'
+      ) {
         return;
       }
       const coords = latestCoordsRef.current;
@@ -332,42 +326,57 @@ export const NavigationScreen: React.FC = () => {
       }
 
       const now = Date.now();
-      const timeElapsed = now - lastTxTimeRef.current >= 3000;
+      const spd = coords.speedKmh ?? 0;
+      const stepChanged = idx !== lastTxStepRef.current;
       const distDelta =
-        lastTxDistRef.current === null ||
-        Math.abs(lastTxDistRef.current - distanceMeters) > 20;
+        lastTxDistRef.current === null
+          ? 999
+          : Math.abs(lastTxDistRef.current - distanceMeters);
+      const movedEnough = distDelta >= 25 && now - lastTxTimeRef.current >= 2500;
+      const movingPeriodic = spd >= 3 && now - lastTxTimeRef.current >= 5000;
 
-      if (force || timeElapsed || distDelta) {
-        lastTxTimeRef.current = now;
-        lastTxDistRef.current = distanceMeters;
-        const distanceLabel =
-          currentStep.direction === 'ARRIVED' && distanceMeters < 25
-            ? '0m'
-            : formatDistanceLabel(distanceMeters);
+      if (!force && !stepChanged && !movedEnough && !movingPeriodic) {
+        return;
+      }
 
-        const mapPoints = projectGeoRouteToClusterMap(
-          osrmGeometryRef.current,
-          { lat: coords.lat, lon: coords.lon }
-        );
+      const distanceLabel =
+        currentStep.direction === 'ARRIVED' && distanceMeters < 25
+          ? '0m'
+          : formatDistanceLabel(distanceMeters);
 
-        const spd = coords.speedKmh ?? 0;
-        setGpsLiveSpeed(spd);
+      const mapPoints = projectGeoRouteToClusterMap(
+        osrmGeometryRef.current,
+        { lat: coords.lat, lon: coords.lon }
+      );
 
-        void bleService.sendNavCommand({
-          direction: currentStep.direction,
-          distance: distanceLabel,
-          street: currentStep.street,
-          speed: spd,
-          points: mapPoints.length > 0 ? mapPoints : undefined,
-        });
+      const cmd = {
+        direction: currentStep.direction,
+        distance: distanceLabel,
+        street: currentStep.street,
+        speed: spd,
+        points: mapPoints.length > 0 ? mapPoints : undefined,
+      };
+      const candidatePayload = formatNavPayload(cmd).payload;
 
-        setGpsStatusText(
-          `Step ${idx + 1}/${steps.length} • ${currentStep.direction} ${distanceLabel} (${currentStep.street})`
-        );
+      // Never re-send identical payload when stationary
+      if (!force && !stepChanged && candidatePayload === lastTxPayloadRef.current) {
+        return;
+      }
 
-        if (currentStep.direction === 'ARRIVED' && distanceMeters < 25) {
-          stopGpsNav(false);
-        }
+      lastTxTimeRef.current = now;
+      lastTxDistRef.current = distanceMeters;
+      lastTxStepRef.current = idx;
+      lastTxPayloadRef.current = candidatePayload;
+      setGpsLiveSpeed(spd);
+
+      void bleService.sendNavCommand(cmd);
+
+      setGpsStatusText(
+        `Step ${idx + 1}/${steps.length} • ${currentStep.direction} ${distanceLabel} (${currentStep.street})`
+      );
+
+      if (currentStep.direction === 'ARRIVED' && distanceMeters < 25) {
+        stopGpsNav(false);
       }
     },
     [stopGpsNav]
@@ -441,6 +450,8 @@ export const NavigationScreen: React.FC = () => {
       osrmIndexRef.current = 0;
       lastTxTimeRef.current = 0;
       lastTxDistRef.current = null;
+      lastTxStepRef.current = -1;
+      lastTxPayloadRef.current = null;
       isGpsNavActiveRef.current = true;
       setOsrmSteps(routeResult.steps);
       setOsrmStepIndex(0);
@@ -456,8 +467,8 @@ export const NavigationScreen: React.FC = () => {
       const sub = await Location.watchPositionAsync(
         {
           accuracy: Location.Accuracy.BestForNavigation,
-          timeInterval: 1000,
-          distanceInterval: 5,
+          timeInterval: 1500,
+          distanceInterval: 10,
         },
         (loc) => {
           if (myEpoch !== gpsNavEpochRef.current || !isGpsNavActiveRef.current) {
@@ -485,7 +496,7 @@ export const NavigationScreen: React.FC = () => {
           return;
         }
         pushCurrentGpsManeuver(false);
-      }, 3000);
+      }, 5000);
     } catch (err) {
       if (myEpoch !== gpsNavEpochRef.current) {
         return;

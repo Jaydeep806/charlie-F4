@@ -22,6 +22,7 @@ interface RadialClusterCardProps {
   fuel: number;
   batt: number;
   battPct: number;
+  charging?: 0 | 1;
   isConnected: boolean;
 }
 
@@ -49,6 +50,7 @@ export const RadialClusterCard: React.FC<RadialClusterCardProps> = ({
   fuel,
   batt,
   battPct,
+  charging = 0,
   isConnected,
 }) => {
   const clampedSpeed = Math.max(0, Math.min(MAP_BOUNDS.SPEED_MAX, speed));
@@ -471,10 +473,16 @@ export const RadialClusterCard: React.FC<RadialClusterCardProps> = ({
           </View>
           <Text style={styles.miniLabel}>{batt.toFixed(1)}V</Text>
           <Text style={styles.miniValue}>{clampedBattPct}%</Text>
-          {isLowBatt && (
-            <View style={styles.lowBattBadge}>
-              <Text style={styles.lowBattText}>LOW BATT</Text>
+          {charging === 1 ? (
+            <View style={styles.chgBadge}>
+              <Text style={styles.chgText}>CHG</Text>
             </View>
+          ) : (
+            isLowBatt && (
+              <View style={styles.lowBattBadge}>
+                <Text style={styles.lowBattText}>LOW BATT</Text>
+              </View>
+            )
           )}
         </View>
       </View>
@@ -582,6 +590,20 @@ const styles = StyleSheet.create({
   },
   lowBattText: {
     color: '#FFFFFF',
+    fontSize: 8,
+    fontWeight: '900',
+  },
+  chgBadge: {
+    marginTop: 3,
+    backgroundColor: THEME.colors.accentSurface,
+    borderColor: THEME.colors.accentBorder,
+    borderWidth: 1,
+    borderRadius: 4,
+    paddingHorizontal: 5,
+    paddingVertical: 1,
+  },
+  chgText: {
+    color: THEME.colors.accent,
     fontSize: 8,
     fontWeight: '900',
   },

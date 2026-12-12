@@ -12,6 +12,9 @@ export type NavDirection =
   | 'INFO'
   | 'READY';
 
+export type ClusterThemeId = 0 | 1 | 2 | 3;
+export type ClusterDisplayMode = 0 | 1;
+
 export interface MapPoint {
   x: number;
   y: number;
@@ -21,9 +24,14 @@ export interface TelemetryData {
   fuel: number;
   batt: number;
   battPct: number;
+  charging: 0 | 1;
   lean: number;
+  pitch: number | null;
   crash: 0 | 1;
   speed: number | null;
+  theme: ClusterThemeId | null;
+  muted: boolean | null;
+  uiMode: ClusterDisplayMode | null;
   lastUpdated: number | null;
 }
 

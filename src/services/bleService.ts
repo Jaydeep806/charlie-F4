@@ -13,7 +13,13 @@ import {
 } from 'react-native-ble-plx';
 import { BLE_CONFIG } from '../constants/ble';
 import { useClusterStore } from '../store/useClusterStore';
-import { NavCommand, ScannedDevice, TelemetryData } from '../types/cluster';
+import {
+  ClusterDisplayMode,
+  ClusterThemeId,
+  NavCommand,
+  ScannedDevice,
+  TelemetryData,
+} from '../types/cluster';
 import { formatNavPayload } from './mapUtils';
 import { requestBlePermissions } from './permissions';
 
@@ -36,6 +42,8 @@ let scanFlushHandle: ReturnType<typeof setInterval> | null = null;
 let isScanningActive = false;
 let scanEpoch = 0;
 let connectEpoch = 0;
+let navTxEpoch = 0;
+let writeQueue: Promise<boolean> = Promise.resolve(true);
 let scanDirty = false;
 const scanBuffer = new Map<string, ScannedDevice>();
 
@@ -144,7 +152,13 @@ function parseTelemetryPayload(
       typeof parsed.lean === 'number' && Number.isFinite(parsed.lean)
         ? Math.max(-90, Math.min(90, Math.round(parsed.lean)))
         : 0;
+    const rawPitch = parsed.pitch;
+    const pitch =
+      typeof rawPitch === 'number' && Number.isFinite(rawPitch)
+        ? Math.max(-90, Math.min(90, Math.round(rawPitch)))
+        : null;
     const crash: 0 | 1 = parsed.crash === 1 ? 1 : 0;
+    const charging: 0 | 1 = parsed.charging === 1 ? 1 : 0;
 
     const rawSpeed = parsed.speed ?? parsed.spd ?? parsed.kmh ?? parsed.vel;
     let speed: number | null = null;
@@ -157,7 +171,42 @@ function parseTelemetryPayload(
       }
     }
 
-    return { fuel, batt, battPct, lean, crash, speed };
+    const rawTheme = parsed.theme;
+    const theme: ClusterThemeId | null =
+      typeof rawTheme === 'number' &&
+      Number.isInteger(rawTheme) &&
+      rawTheme >= 0 &&
+      rawTheme <= 3
+        ? (rawTheme as ClusterThemeId)
+        : null;
+
+    let muted: boolean | null = null;
+    if (typeof parsed.muted === 'number' || typeof parsed.muted === 'boolean') {
+      muted = parsed.muted === 1 || parsed.muted === true;
+    } else if (typeof parsed.buzzer === 'number' || typeof parsed.buzzer === 'boolean') {
+      muted = parsed.buzzer === 0 || parsed.buzzer === false;
+    }
+
+    let uiMode: ClusterDisplayMode | null = null;
+    if (parsed.mode === 0 || parsed.mode === 1) {
+      uiMode = parsed.mode;
+    } else if (parsed.uiMode === 0 || parsed.uiMode === 1) {
+      uiMode = parsed.uiMode;
+    }
+
+    return {
+      fuel,
+      batt,
+      battPct,
+      charging,
+      lean,
+      pitch,
+      crash,
+      speed,
+      theme,
+      muted,
+      uiMode,
+    };
   } catch {
     return null;
   }
@@ -631,7 +680,70 @@ export const bleService = {
     store.appendLog('INFO', 'Disconnected by user.');
   },
 
+  async writeRawPayload(payload: string): Promise<boolean> {
+    const runWrite = async (): Promise<boolean> => {
+      const store = useClusterStore.getState();
+
+      if (store.connectionStatus !== 'connected' || !activeDevice) {
+        store.appendLog('ERR', `Write blocked (not connected): ${payload}`);
+        return false;
+      }
+
+      const payloadBytes = Buffer.byteLength(payload, 'utf-8');
+      const base64Payload = Buffer.from(payload, 'utf-8').toString('base64');
+      const needsLongWrite = payloadBytes > Math.max(20, currentNegotiatedMtu - 3);
+
+      try {
+        if (needsLongWrite) {
+          await activeDevice.writeCharacteristicWithResponseForService(
+            BLE_CONFIG.SERVICE_UUID,
+            BLE_CONFIG.NAV_CHAR_UUID,
+            base64Payload
+          );
+        } else {
+          await activeDevice.writeCharacteristicWithoutResponseForService(
+            BLE_CONFIG.SERVICE_UUID,
+            BLE_CONFIG.NAV_CHAR_UUID,
+            base64Payload
+          );
+        }
+      } catch {
+        try {
+          if (needsLongWrite) {
+            await activeDevice.writeCharacteristicWithoutResponseForService(
+              BLE_CONFIG.SERVICE_UUID,
+              BLE_CONFIG.NAV_CHAR_UUID,
+              base64Payload
+            );
+          } else {
+            await activeDevice.writeCharacteristicWithResponseForService(
+              BLE_CONFIG.SERVICE_UUID,
+              BLE_CONFIG.NAV_CHAR_UUID,
+              base64Payload
+            );
+          }
+        } catch (writeErr) {
+          store.appendLog(
+            'ERR',
+            `BLE write failed: ${
+              writeErr instanceof Error ? writeErr.message : String(writeErr)
+            }`
+          );
+          return false;
+        }
+      }
+
+      store.appendLog('TX', payload);
+      return true;
+    };
+
+    const next = writeQueue.then(runWrite, runWrite);
+    writeQueue = next.catch(() => false);
+    return next;
+  },
+
   async sendNavCommand(command: NavCommand): Promise<boolean> {
+    const myNavEpoch = navTxEpoch;
     const store = useClusterStore.getState();
     const { payload, normalized } = formatNavPayload(command);
 
@@ -640,52 +752,62 @@ export const bleService = {
       return false;
     }
 
-    const payloadBytes = Buffer.byteLength(payload, 'utf-8');
-    const base64Payload = Buffer.from(payload, 'utf-8').toString('base64');
-    const needsLongWrite = payloadBytes > Math.max(20, currentNegotiatedMtu - 3);
-
-    try {
-      if (needsLongWrite) {
-        await activeDevice.writeCharacteristicWithResponseForService(
-          BLE_CONFIG.SERVICE_UUID,
-          BLE_CONFIG.NAV_CHAR_UUID,
-          base64Payload
-        );
-      } else {
-        await activeDevice.writeCharacteristicWithoutResponseForService(
-          BLE_CONFIG.SERVICE_UUID,
-          BLE_CONFIG.NAV_CHAR_UUID,
-          base64Payload
-        );
-      }
-    } catch {
-      try {
-        if (needsLongWrite) {
-          await activeDevice.writeCharacteristicWithoutResponseForService(
-            BLE_CONFIG.SERVICE_UUID,
-            BLE_CONFIG.NAV_CHAR_UUID,
-            base64Payload
-          );
-        } else {
-          await activeDevice.writeCharacteristicWithResponseForService(
-            BLE_CONFIG.SERVICE_UUID,
-            BLE_CONFIG.NAV_CHAR_UUID,
-            base64Payload
-          );
-        }
-      } catch (writeErr) {
-        store.appendLog(
-          'ERR',
-          `BLE write failed: ${
-            writeErr instanceof Error ? writeErr.message : String(writeErr)
-          }`
-        );
-        return false;
-      }
+    const ok = await this.writeRawPayload(payload);
+    // Do not let a queued stale nav write overwrite state after clearNavigation()
+    if (ok && myNavEpoch === navTxEpoch) {
+      store.setActiveNav(normalized);
     }
+    return ok;
+  },
 
-    store.setActiveNav(normalized);
-    store.appendLog('TX', payload);
-    return true;
+  async clearNavigation(street = 'Standby'): Promise<boolean> {
+    navTxEpoch += 1;
+    const store = useClusterStore.getState();
+    const cleared: NavCommand = {
+      direction: 'READY',
+      distance: '--',
+      street,
+    };
+    store.setActiveNav(cleared);
+    if (store.connectionStatus !== 'connected' || !activeDevice) {
+      return false;
+    }
+    return this.writeRawPayload(`READY|--|${street}`);
+  },
+
+  async setBuzzerMuted(muted: boolean): Promise<boolean> {
+    const store = useClusterStore.getState();
+    store.setBuzzerMuted(muted);
+    const payload = muted ? 'BUZZER|0' : 'BUZZER|1';
+    if (store.connectionStatus !== 'connected') {
+      store.appendLog(
+        'INFO',
+        `Phone alerts ${muted ? 'muted' : 'unmuted'} (cluster offline).`
+      );
+      return false;
+    }
+    const ok = await this.writeRawPayload(payload);
+    if (ok) {
+      store.appendLog('INFO', `Buzzer ${muted ? 'MUTED' : 'UNMUTED'}.`);
+    }
+    return ok;
+  },
+
+  async setClusterTheme(themeId: ClusterThemeId): Promise<boolean> {
+    const store = useClusterStore.getState();
+    const ok = await this.writeRawPayload(`THEME|${themeId}`);
+    if (ok) {
+      store.setActiveTheme(themeId);
+    }
+    return ok;
+  },
+
+  async setClusterDisplayMode(mode: ClusterDisplayMode): Promise<boolean> {
+    const store = useClusterStore.getState();
+    const ok = await this.writeRawPayload(`MODE|${mode}`);
+    if (ok) {
+      store.setClusterDisplayMode(mode);
+    }
+    return ok;
   },
 };

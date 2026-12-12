@@ -1,5 +1,7 @@
 import { create } from 'zustand';
 import {
+  ClusterDisplayMode,
+  ClusterThemeId,
   ConnectedDeviceInfo,
   ConnectionStatus,
   LogEntry,
@@ -14,9 +16,14 @@ const INITIAL_TELEMETRY: TelemetryData = {
   fuel: 0,
   batt: 0,
   battPct: 0,
+  charging: 0,
   lean: 0,
+  pitch: null,
   crash: 0,
   speed: null,
+  theme: null,
+  muted: null,
+  uiMode: null,
   lastUpdated: null,
 };
 
@@ -62,6 +69,11 @@ interface ClusterState {
   activeNav: NavCommand;
   isDemoRunning: boolean;
   demoStepIndex: number;
+  buzzerMuted: boolean;
+  activeTheme: ClusterThemeId;
+  clusterDisplayMode: ClusterDisplayMode;
+  tiltInverted: boolean;
+  tiltAxisMode: 'auto' | 'roll' | 'pitch';
   crashDismissedAt: number | null;
   bluetoothDisabledPrompt: boolean;
   scanModalOpen: boolean;
@@ -78,6 +90,11 @@ interface ClusterState {
   setActiveNav: (nav: NavCommand) => void;
   setDemoRunning: (running: boolean) => void;
   setDemoStepIndex: (index: number) => void;
+  setBuzzerMuted: (muted: boolean) => void;
+  setActiveTheme: (theme: ClusterThemeId) => void;
+  setClusterDisplayMode: (mode: ClusterDisplayMode) => void;
+  toggleTiltInverted: () => void;
+  cycleTiltAxisMode: () => void;
   dismissCrashAlert: () => void;
   setBluetoothDisabledPrompt: (show: boolean) => void;
   setScanModalOpen: (open: boolean) => void;
@@ -95,6 +112,11 @@ export const useClusterStore = create<ClusterState>((set) => ({
   activeNav: INITIAL_NAV,
   isDemoRunning: false,
   demoStepIndex: -1,
+  buzzerMuted: false,
+  activeTheme: 0,
+  clusterDisplayMode: 0,
+  tiltInverted: true,
+  tiltAxisMode: 'auto',
   crashDismissedAt: null,
   bluetoothDisabledPrompt: false,
   scanModalOpen: false,
@@ -124,6 +146,10 @@ export const useClusterStore = create<ClusterState>((set) => ({
         ...data,
         lastUpdated: Date.now(),
       },
+      activeTheme: data.theme !== null ? data.theme : state.activeTheme,
+      buzzerMuted: data.muted !== null ? data.muted : state.buzzerMuted,
+      clusterDisplayMode:
+        data.uiMode !== null ? data.uiMode : state.clusterDisplayMode,
       // Reset crash acknowledgment once hardware clears crash back to 0
       crashDismissedAt: data.crash === 0 ? null : state.crashDismissedAt,
     })),
@@ -148,6 +174,25 @@ export const useClusterStore = create<ClusterState>((set) => ({
     })),
 
   setDemoStepIndex: (demoStepIndex) => set({ demoStepIndex }),
+
+  setBuzzerMuted: (buzzerMuted) => set({ buzzerMuted }),
+
+  setActiveTheme: (activeTheme) => set({ activeTheme }),
+
+  setClusterDisplayMode: (clusterDisplayMode) => set({ clusterDisplayMode }),
+
+  toggleTiltInverted: () =>
+    set((state) => ({ tiltInverted: !state.tiltInverted })),
+
+  cycleTiltAxisMode: () =>
+    set((state) => ({
+      tiltAxisMode:
+        state.tiltAxisMode === 'auto'
+          ? 'pitch'
+          : state.tiltAxisMode === 'pitch'
+          ? 'roll'
+          : 'auto',
+    })),
 
   dismissCrashAlert: () =>
     set((state) => ({

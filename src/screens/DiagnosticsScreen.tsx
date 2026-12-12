@@ -66,11 +66,7 @@ export const DiagnosticsScreen: React.FC = () => {
       return;
     }
 
-    await bleService.sendNavCommand({
-      direction: 'READY',
-      distance: '--',
-      street,
-    });
+    await bleService.clearNavigation(street);
   };
 
   return (

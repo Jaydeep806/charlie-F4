@@ -17,3 +17,15 @@ export const MAP_BOUNDS = {
   SPEED_MIN: 0,
   SPEED_MAX: 140,
 } as const;
+
+export const CLUSTER_THEMES = [
+  { id: 0 as const, label: 'CITY', color: '#00FFFF' },
+  { id: 1 as const, label: 'SPORT', color: '#FF3C28' },
+  { id: 2 as const, label: 'ECO', color: '#50FF78' },
+  { id: 3 as const, label: 'NIGHT', color: '#FFAA28' },
+] as const;
+
+export const CLUSTER_DISPLAY_MODES = [
+  { id: 0 as const, label: 'Bike Gauges' },
+  { id: 1 as const, label: 'Route Map' },
+] as const;

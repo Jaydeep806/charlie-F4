@@ -13,10 +13,10 @@ import {
 } from 'react-native';
 import Svg, { Circle, Line, Path } from 'react-native-svg';
 import { ClusterMapPreview } from '../components/ClusterMapPreview';
+import { ClusterModeCard } from '../components/ClusterModeCard';
 import { NavArrow } from '../components/NavArrow';
 import { RadialClusterCard } from '../components/RadialClusterCard';
 import { VehicleStageCard } from '../components/VehicleStageCard';
-import { DEMO_ROUTE_STEPS } from '../constants/demoRoute';
 import { THEME } from '../constants/theme';
 import { bleService } from '../services/bleService';
 import { useClusterStore } from '../store/useClusterStore';
@@ -33,6 +33,7 @@ export const DashboardScreen: React.FC = () => {
   const telemetry = useClusterStore((s) => s.telemetry);
   const activeNav = useClusterStore((s) => s.activeNav);
   const isDemoRunning = useClusterStore((s) => s.isDemoRunning);
+  const buzzerMuted = useClusterStore((s) => s.buzzerMuted);
   const setScanModalOpen = useClusterStore((s) => s.setScanModalOpen);
   const triggerCrashTest = useClusterStore((s) => s.triggerCrashTest);
 
@@ -51,6 +52,7 @@ export const DashboardScreen: React.FC = () => {
 
   // Staggered cockpit boot-up animation (4 cards)
   const cardAnims = useRef([
+    new Animated.Value(0),
     new Animated.Value(0),
     new Animated.Value(0),
     new Animated.Value(0),
@@ -97,11 +99,7 @@ export const DashboardScreen: React.FC = () => {
       );
       return;
     }
-    void bleService.sendNavCommand({
-      direction: 'READY',
-      distance: '--',
-      street: 'Standby',
-    });
+    void bleService.clearNavigation('Standby');
   };
 
   const handleTestBeep = () => {
@@ -112,23 +110,14 @@ export const DashboardScreen: React.FC = () => {
       );
       return;
     }
-    void bleService.sendNavCommand({
-      direction: 'READY',
-      distance: '--',
-      street: 'Connected',
-    });
+    void bleService.clearNavigation('Connected');
   };
 
   const handleQuickDemo = () => {
-    if (isDemoRunning) {
-      navigation.navigate('Navigation');
-      return;
-    }
     if (!isConnected) {
       setScanModalOpen(true);
       return;
     }
-    void bleService.sendNavCommand(DEMO_ROUTE_STEPS[0]);
     navigation.navigate('Navigation');
   };
 
@@ -192,13 +181,16 @@ export const DashboardScreen: React.FC = () => {
       <Animated.View style={cardStyle(cardAnims[1])}>
         <VehicleStageCard
           lean={telemetry.lean}
+          pitch={telemetry.pitch}
           speed={resolvedSpeed}
           crash={telemetry.crash}
           isDemoRunning={isDemoRunning}
           isConnected={isConnected}
+          buzzerMuted={buzzerMuted}
           onStandby={handleStandby}
           onOpenScanner={() => setScanModalOpen(true)}
           onToggleDemo={handleQuickDemo}
+          onToggleMute={() => void bleService.setBuzzerMuted(!buzzerMuted)}
           onTestBeep={handleTestBeep}
           onOpenDiagnostics={() => navigation.navigate('Diagnostics')}
         />
@@ -212,12 +204,18 @@ export const DashboardScreen: React.FC = () => {
           fuel={telemetry.fuel}
           batt={telemetry.batt}
           battPct={telemetry.battPct}
+          charging={telemetry.charging}
           isConnected={isConnected}
         />
       </Animated.View>
 
-      {/* 4. Active Navigation & Dark Vector Map Card */}
-      <Animated.View style={[styles.mapCard, cardStyle(cardAnims[3])]}>
+      {/* 4. Buzzer Mute & Riding/Display Mode Switcher (Below Speed) */}
+      <Animated.View style={cardStyle(cardAnims[3])}>
+        <ClusterModeCard />
+      </Animated.View>
+
+      {/* 5. Active Navigation & Dark Vector Map Card */}
+      <Animated.View style={[styles.mapCard, cardStyle(cardAnims[4])]}>
         <View style={styles.mapCardHeader}>
           <NavArrow direction={activeNav.direction} size={22} />
           <View style={styles.mapHeaderText}>

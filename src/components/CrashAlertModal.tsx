@@ -14,19 +14,22 @@ import { useClusterStore } from '../store/useClusterStore';
 export const CrashAlertModal: React.FC = () => {
   const crash = useClusterStore((s) => s.telemetry.crash);
   const lean = useClusterStore((s) => s.telemetry.lean);
+  const buzzerMuted = useClusterStore((s) => s.buzzerMuted);
   const crashDismissedAt = useClusterStore((s) => s.crashDismissedAt);
   const dismissCrashAlert = useClusterStore((s) => s.dismissCrashAlert);
 
   const isVisible = crash === 1 && crashDismissedAt === null;
 
   useEffect(() => {
-    if (isVisible) {
+    if (isVisible && !buzzerMuted) {
       Vibration.vibrate([0, 400, 200, 400]);
+    } else {
+      Vibration.cancel();
     }
     return () => {
       Vibration.cancel();
     };
-  }, [isVisible]);
+  }, [isVisible, buzzerMuted]);
 
   return (
     <Modal
@@ -79,7 +82,8 @@ export const CrashAlertModal: React.FC = () => {
 
           <Text style={styles.alertTitle}>CRASH / TILT ALERT</Text>
           <Text style={styles.alertSubtitle}>
-            MPU6050 threshold exceeded on VisteonCluster. Buzzer active.
+            MPU6050 threshold exceeded on VisteonCluster.{' '}
+            {buzzerMuted ? 'Buzzer muted.' : 'Buzzer active.'}
           </Text>
 
           <View style={styles.angleCard}>

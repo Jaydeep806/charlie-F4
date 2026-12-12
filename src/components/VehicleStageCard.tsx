@@ -14,52 +14,115 @@ import Svg, {
   Stop,
 } from 'react-native-svg';
 import { THEME } from '../constants/theme';
+import { useClusterStore } from '../store/useClusterStore';
 
 interface VehicleStageCardProps {
   lean: number;
+  pitch: number | null;
   speed: number;
   crash: 0 | 1;
   isDemoRunning: boolean;
   isConnected: boolean;
+  buzzerMuted: boolean;
   onStandby: () => void;
   onOpenScanner: () => void;
   onToggleDemo: () => void;
+  onToggleMute: () => void;
   onTestBeep: () => void;
   onOpenDiagnostics: () => void;
 }
 
 export const VehicleStageCard: React.FC<VehicleStageCardProps> = ({
   lean,
+  pitch,
   speed,
   crash,
   isDemoRunning,
   isConnected,
+  buzzerMuted,
   onStandby,
   onOpenScanner,
   onToggleDemo,
+  onToggleMute,
   onTestBeep,
   onOpenDiagnostics,
 }) => {
+  const tiltInverted = useClusterStore((s) => s.tiltInverted);
+  const tiltAxisMode = useClusterStore((s) => s.tiltAxisMode);
+  const toggleTiltInverted = useClusterStore((s) => s.toggleTiltInverted);
+  const cycleTiltAxisMode = useClusterStore((s) => s.cycleTiltAxisMode);
+
   const clampedLean = Math.max(-60, Math.min(60, lean));
+  const clampedPitch =
+    pitch !== null ? Math.max(-60, Math.min(60, pitch)) : 0;
   const clampedSpeed = Math.max(0, Math.min(140, speed));
-  const isTiltAlert = crash === 1 || Math.abs(clampedLean) > 45;
-  const formattedLean =
-    clampedLean > 0 ? `+${clampedLean}°` : `${clampedLean}°`;
+
+  const sign = tiltInverted ? -1 : 1;
+
+  let rawRoll = clampedLean;
+  let rawPitch = pitch !== null ? clampedPitch : 0;
+  if (tiltAxisMode === 'pitch') {
+    rawRoll = 0;
+    rawPitch = clampedLean;
+  } else if (tiltAxisMode === 'roll') {
+    rawRoll = clampedLean;
+    rawPitch = 0;
+  }
+
+  const effectiveRoll = Math.max(-60, Math.min(60, rawRoll * sign));
+  const effectivePitch = Math.max(-60, Math.min(60, rawPitch * sign));
+
+  const autoUsePitch =
+    tiltAxisMode === 'auto' &&
+    pitch !== null &&
+    Math.abs(effectivePitch) > Math.abs(effectiveRoll) + 2;
+  const showingPitch = tiltAxisMode === 'pitch' || autoUsePitch;
+  const primaryAngle = showingPitch ? effectivePitch : effectiveRoll;
+  const isTiltAlert =
+    crash === 1 ||
+    Math.abs(clampedLean) > 45 ||
+    Math.abs(effectivePitch) > 45;
+
+  const formattedAngle =
+    primaryAngle > 0 ? `+${primaryAngle}°` : `${primaryAngle}°`;
+
+  const directionLabel = showingPitch
+    ? primaryAngle === 0
+      ? 'LEVEL'
+      : primaryAngle > 0
+      ? 'FWD / DOWN'
+      : 'BACK / UP'
+    : primaryAngle === 0
+    ? 'LEVEL'
+    : primaryAngle > 0
+    ? 'RIGHT TILT'
+    : 'LEFT TILT';
+
+  const tiltDotPercent = ((primaryAngle + 60) / 120) * 100;
 
   // Smooth spring animations for 3D vehicle roll/pitch & suspension float
-  const leanAnim = useRef(new Animated.Value(clampedLean)).current;
+  const rollAnim = useRef(new Animated.Value(effectiveRoll)).current;
+  const pitchAnim = useRef(new Animated.Value(effectivePitch)).current;
   const floatAnim = useRef(new Animated.Value(0)).current;
   const ringPulseAnim = useRef(new Animated.Value(0)).current;
   const speedStreakAnim = useRef(new Animated.Value(0)).current;
 
   useEffect(() => {
-    Animated.spring(leanAnim, {
-      toValue: clampedLean,
-      friction: 7,
-      tension: 55,
-      useNativeDriver: true,
-    }).start();
-  }, [clampedLean, leanAnim]);
+    Animated.parallel([
+      Animated.spring(rollAnim, {
+        toValue: effectiveRoll,
+        friction: 7,
+        tension: 60,
+        useNativeDriver: true,
+      }),
+      Animated.spring(pitchAnim, {
+        toValue: effectivePitch,
+        friction: 7,
+        tension: 60,
+        useNativeDriver: true,
+      }),
+    ]).start();
+  }, [effectiveRoll, effectivePitch, rollAnim, pitchAnim]);
 
   useEffect(() => {
     const floatLoop = Animated.loop(
@@ -122,24 +185,40 @@ export const VehicleStageCard: React.FC<VehicleStageCardProps> = ({
     return () => streakLoop.stop();
   }, [clampedSpeed, speedStreakAnim]);
 
-  const vehicleTranslateY = floatAnim.interpolate({
-    inputRange: [0, 1],
-    outputRange: [0, -3.5],
-  });
+  const vehicleTranslateY = Animated.add(
+    floatAnim.interpolate({
+      inputRange: [0, 1],
+      outputRange: [0, -3.5],
+    }),
+    pitchAnim.interpolate({
+      inputRange: [-60, 0, 60],
+      outputRange: [-7, 0, 7],
+    })
+  );
 
-  const vehicleRotateZ = leanAnim.interpolate({
+  const vehicleRotateZ = rollAnim.interpolate({
     inputRange: [-60, 0, 60],
-    outputRange: ['-16deg', '0deg', '16deg'],
+    outputRange: ['-18deg', '0deg', '18deg'],
   });
 
-  const vehicleRotateY = leanAnim.interpolate({
+  const vehicleRotateY = rollAnim.interpolate({
     inputRange: [-60, 0, 60],
     outputRange: ['-14deg', '0deg', '14deg'],
   });
 
-  const shadowShiftX = leanAnim.interpolate({
+  const vehicleRotateX = pitchAnim.interpolate({
     inputRange: [-60, 0, 60],
-    outputRange: [-12, 0, 12],
+    outputRange: ['-16deg', '6deg', '26deg'],
+  });
+
+  const vehicleScale = pitchAnim.interpolate({
+    inputRange: [-60, 0, 60],
+    outputRange: [0.93, 1, 1.07],
+  });
+
+  const shadowShiftX = rollAnim.interpolate({
+    inputRange: [-60, 0, 60],
+    outputRange: [-14, 0, 14],
   });
 
   const ringGlowOpacity = ringPulseAnim.interpolate({
@@ -166,7 +245,7 @@ export const VehicleStageCard: React.FC<VehicleStageCardProps> = ({
 
   return (
     <View style={styles.card}>
-      {/* Top Row */}
+      {/* Top Row: Title & Calibration Pills */}
       <View style={styles.topRow}>
         <View style={styles.titleWrap}>
           <Text style={styles.sectionLabel}>VEHICLE STAGE</Text>
@@ -177,32 +256,97 @@ export const VehicleStageCard: React.FC<VehicleStageCardProps> = ({
           )}
         </View>
         <View style={styles.badgesRow}>
+          <Pressable
+            style={({ pressed }) => [
+              styles.calChip,
+              pressed && { opacity: 0.7 },
+            ]}
+            hitSlop={6}
+            onPress={cycleTiltAxisMode}
+          >
+            <Text style={styles.calChipText}>
+              {tiltAxisMode === 'auto'
+                ? 'AXIS: AUTO'
+                : tiltAxisMode === 'pitch'
+                ? 'AXIS: PITCH'
+                : 'AXIS: ROLL'}
+            </Text>
+          </Pressable>
+          <Pressable
+            style={({ pressed }) => [
+              styles.calChip,
+              tiltInverted && styles.calChipActive,
+              pressed && { opacity: 0.7 },
+            ]}
+            hitSlop={6}
+            onPress={toggleTiltInverted}
+          >
+            <Text
+              style={[
+                styles.calChipText,
+                tiltInverted && { color: THEME.colors.accent },
+              ]}
+            >
+              {tiltInverted ? 'INV: ON' : 'INV: OFF'}
+            </Text>
+          </Pressable>
+        </View>
+      </View>
+
+      {/* Large Prominent Tilt Degree Readout Banner */}
+      <View
+        style={[
+          styles.tiltHeroRow,
+          isTiltAlert && styles.tiltHeroRowAlert,
+        ]}
+      >
+        <View style={styles.tiltDegreeWrap}>
+          <Text
+            style={[
+              styles.tiltDegreeBig,
+              isTiltAlert && { color: THEME.colors.critical },
+            ]}
+          >
+            {formattedAngle}
+          </Text>
+          <View>
+            <Text style={styles.tiltDirTitle}>{directionLabel}</Text>
+            <Text style={styles.tiltRawMeta}>
+              MPU6050{pitch !== null ? ` • Pitch ${effectivePitch > 0 ? `+${effectivePitch}` : effectivePitch}°` : ''}
+            </Text>
+          </View>
+        </View>
+
+        <View style={styles.tiltBarCol}>
           {isTiltAlert && (
             <View style={styles.tiltAlertPill}>
               <Text style={styles.tiltAlertText}>TILT ALERT</Text>
             </View>
           )}
-          <View
-            style={[
-              styles.leanBadge,
-              isTiltAlert && styles.leanBadgeAlert,
-            ]}
-          >
-            <Text
+          <View style={styles.tiltBarTrack}>
+            <View style={styles.tiltCenterMark} />
+            <View
               style={[
-                styles.leanBadgeText,
-                isTiltAlert && { color: '#FFFFFF' },
+                styles.tiltBarDot,
+                {
+                  left: `${Math.max(4, Math.min(92, tiltDotPercent))}%`,
+                  backgroundColor: isTiltAlert
+                    ? THEME.colors.critical
+                    : THEME.colors.accent,
+                },
               ]}
-            >
-              {formattedLean}
-            </Text>
+            />
+          </View>
+          <View style={styles.tiltScaleLabels}>
+            <Text style={styles.tiltScaleText}>-60°</Text>
+            <Text style={styles.tiltScaleText}>0°</Text>
+            <Text style={styles.tiltScaleText}>+60°</Text>
           </View>
         </View>
       </View>
 
       {/* 3D Perspective Neon Lime Stage + Rear Sports Silhouette */}
       <View style={styles.stageBox}>
-        {/* Ambient Radial Lime Glow */}
         <Animated.View
           pointerEvents="none"
           style={[
@@ -214,7 +358,6 @@ export const VehicleStageCard: React.FC<VehicleStageCardProps> = ({
           ]}
         />
 
-        {/* Speed-Reactive Road Motion Streaks */}
         {speedActive && (
           <Animated.View
             pointerEvents="none"
@@ -243,7 +386,6 @@ export const VehicleStageCard: React.FC<VehicleStageCardProps> = ({
           </Animated.View>
         )}
 
-        {/* Base 3D Perspective Glowing Platform SVG */}
         <Animated.View
           pointerEvents="none"
           style={[
@@ -268,7 +410,6 @@ export const VehicleStageCard: React.FC<VehicleStageCardProps> = ({
               </RadialGradient>
             </Defs>
 
-            {/* Distant Headlight Reflection */}
             <G opacity={0.55}>
               <Ellipse cx={136} cy={22} rx={10} ry={2.4} fill="#C8F526" />
               <Ellipse cx={164} cy={22} rx={10} ry={2.4} fill="#C8F526" />
@@ -280,7 +421,6 @@ export const VehicleStageCard: React.FC<VehicleStageCardProps> = ({
               />
             </G>
 
-            {/* 3D Perspective Neon Lime Platform */}
             <Ellipse cx={150} cy={128} rx={120} ry={25} fill="url(#stageFloor)" />
             <Ellipse
               cx={150}
@@ -303,7 +443,6 @@ export const VehicleStageCard: React.FC<VehicleStageCardProps> = ({
           </Svg>
         </Animated.View>
 
-        {/* Dynamic Ground Shadow (shifts in 3D with lean) */}
         <Animated.View
           pointerEvents="none"
           style={[
@@ -319,7 +458,6 @@ export const VehicleStageCard: React.FC<VehicleStageCardProps> = ({
           </Svg>
         </Animated.View>
 
-        {/* True 3D Perspective Animated Vehicle Layer */}
         <Animated.View
           pointerEvents="none"
           style={[
@@ -327,10 +465,11 @@ export const VehicleStageCard: React.FC<VehicleStageCardProps> = ({
             {
               transform: [
                 { perspective: 700 },
-                { rotateX: '6deg' },
+                { rotateX: vehicleRotateX },
                 { rotateY: vehicleRotateY },
                 { rotateZ: vehicleRotateZ },
                 { translateY: vehicleTranslateY },
+                { scale: vehicleScale },
               ],
             },
           ]}
@@ -352,7 +491,6 @@ export const VehicleStageCard: React.FC<VehicleStageCardProps> = ({
               </RadialGradient>
             </Defs>
 
-            {/* Rear Tires */}
             <Rect
               x={92}
               y={97}
@@ -374,7 +512,6 @@ export const VehicleStageCard: React.FC<VehicleStageCardProps> = ({
               strokeWidth={1}
             />
 
-            {/* Cabin & Glass Reflection */}
             <Path
               d="M114 66 L124 46 C128 41 172 41 176 46 L186 66 Z"
               fill="#111318"
@@ -385,7 +522,6 @@ export const VehicleStageCard: React.FC<VehicleStageCardProps> = ({
               d="M122 64 L129 49 C133 46 167 46 171 49 L178 64 Z"
               fill="url(#glassGrad)"
             />
-            {/* Roof Specular Rim */}
             <Path
               d="M128 44 Q150 42 172 44"
               stroke="rgba(255,255,255,0.22)"
@@ -393,11 +529,9 @@ export const VehicleStageCard: React.FC<VehicleStageCardProps> = ({
               fill="none"
             />
 
-            {/* Side Mirrors */}
             <Path d="M107 62 L97 60 L100 66 L109 67 Z" fill="#2A2E38" />
             <Path d="M193 62 L203 60 L200 66 L191 67 Z" fill="#2A2E38" />
 
-            {/* Wide Rear Body / Haunches */}
             <Path
               d="M90 88 C90 73 102 65 114 64 L186 64 C198 65 210 73 210 88 L208 112 C208 116 204 118 198 118 L102 118 C96 118 92 116 92 112 Z"
               fill="url(#carBody)"
@@ -405,11 +539,9 @@ export const VehicleStageCard: React.FC<VehicleStageCardProps> = ({
               strokeWidth={1.2}
             />
 
-            {/* Glowing Red Tail-light Halos */}
             <Ellipse cx={112} cy={84} rx={22} ry={9} fill="url(#tailGlow)" />
             <Ellipse cx={188} cy={84} rx={22} ry={9} fill="url(#tailGlow)" />
 
-            {/* Crisp LED Tail-light Bar */}
             <Path d="M97 82 L124 82 L127 86 L97 86 Z" fill="#FF3B30" />
             <Path d="M203 82 L176 82 L173 86 L203 86 Z" fill="#FF3B30" />
             <Line
@@ -422,7 +554,6 @@ export const VehicleStageCard: React.FC<VehicleStageCardProps> = ({
               opacity={0.9}
             />
 
-            {/* License Plate / Diffuser */}
             <Rect
               x={132}
               y={96}
@@ -437,7 +568,6 @@ export const VehicleStageCard: React.FC<VehicleStageCardProps> = ({
           </Svg>
         </Animated.View>
 
-        {/* Left Floating Action: Standby / Lock */}
         <Pressable
           style={({ pressed }) => [
             styles.floatBtnLeft,
@@ -465,7 +595,6 @@ export const VehicleStageCard: React.FC<VehicleStageCardProps> = ({
           </Svg>
         </Pressable>
 
-        {/* Right Floating Action: Glowing Neon Lime BLE Link */}
         <Pressable
           style={({ pressed }) => [
             styles.floatBtnRight,
@@ -487,7 +616,7 @@ export const VehicleStageCard: React.FC<VehicleStageCardProps> = ({
         </Pressable>
       </View>
 
-      {/* 3 Circular Matte-Dark Quick-Action Buttons */}
+      {/* 4 Circular Matte-Dark Quick-Action Buttons */}
       <View style={styles.qaRow}>
         <Pressable
           style={({ pressed }) => [styles.qaItem, pressed && styles.btnPressed]}
@@ -519,6 +648,60 @@ export const VehicleStageCard: React.FC<VehicleStageCardProps> = ({
             ]}
           >
             {isDemoRunning ? 'Stop Demo' : 'Demo'}
+          </Text>
+        </Pressable>
+
+        <Pressable
+          style={({ pressed }) => [styles.qaItem, pressed && styles.btnPressed]}
+          hitSlop={8}
+          onPress={onToggleMute}
+        >
+          <View style={[styles.qaCircle, buzzerMuted && styles.qaCircleMuted]}>
+            <Svg width={16} height={16} viewBox="0 0 24 24" fill="none">
+              <Polygon
+                points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"
+                stroke="#FFFFFF"
+                strokeWidth={2}
+                strokeLinejoin="round"
+              />
+              {buzzerMuted ? (
+                <>
+                  <Line
+                    x1="22"
+                    y1="9"
+                    x2="16"
+                    y2="15"
+                    stroke="#FFFFFF"
+                    strokeWidth={2}
+                    strokeLinecap="round"
+                  />
+                  <Line
+                    x1="16"
+                    y1="9"
+                    x2="22"
+                    y2="15"
+                    stroke="#FFFFFF"
+                    strokeWidth={2}
+                    strokeLinecap="round"
+                  />
+                </>
+              ) : (
+                <Path
+                  d="M15.54 8.46A5 5 0 0 1 15.54 15.54"
+                  stroke="#FFFFFF"
+                  strokeWidth={2}
+                  strokeLinecap="round"
+                />
+              )}
+            </Svg>
+          </View>
+          <Text
+            style={[
+              styles.qaLabel,
+              buzzerMuted && { color: THEME.colors.critical },
+            ]}
+          >
+            {buzzerMuted ? 'Muted' : 'Mute'}
           </Text>
         </Pressable>
 
@@ -604,12 +787,12 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    marginBottom: 4,
+    marginBottom: 8,
   },
   titleWrap: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 8,
+    gap: 6,
   },
   sectionLabel: {
     color: THEME.colors.textSecondary,
@@ -622,49 +805,129 @@ const styles = StyleSheet.create({
     borderColor: THEME.colors.accentBorder,
     borderWidth: 1,
     borderRadius: THEME.radius.pill,
-    paddingHorizontal: 7,
+    paddingHorizontal: 6,
     paddingVertical: 1.5,
   },
   motionBadgeText: {
     color: THEME.colors.accent,
-    fontSize: 8.5,
+    fontSize: 8,
     fontWeight: '800',
     letterSpacing: 0.5,
   },
   badgesRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 6,
+    gap: 5,
+  },
+  calChip: {
+    backgroundColor: '#121212',
+    borderColor: '#2E2E30',
+    borderWidth: 1,
+    borderRadius: THEME.radius.pill,
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+  },
+  calChipActive: {
+    backgroundColor: THEME.colors.accentSurface,
+    borderColor: THEME.colors.accentBorder,
+  },
+  calChipText: {
+    color: THEME.colors.textSecondary,
+    fontSize: 9,
+    fontWeight: '800',
+    letterSpacing: 0.4,
+  },
+  tiltHeroRow: {
+    backgroundColor: '#121315',
+    borderColor: '#27292E',
+    borderWidth: 1,
+    borderRadius: 16,
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 12,
+    marginBottom: 4,
+  },
+  tiltHeroRowAlert: {
+    backgroundColor: '#261314',
+    borderColor: 'rgba(255, 59, 48, 0.5)',
+  },
+  tiltDegreeWrap: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+  },
+  tiltDegreeBig: {
+    color: THEME.colors.accent,
+    fontSize: 32,
+    fontWeight: '900',
+    fontVariant: ['tabular-nums'],
+    lineHeight: 36,
+  },
+  tiltDirTitle: {
+    color: THEME.colors.textPrimary,
+    fontSize: 12,
+    fontWeight: '800',
+    letterSpacing: 0.5,
+  },
+  tiltRawMeta: {
+    color: THEME.colors.textSecondary,
+    fontSize: 10,
+    marginTop: 1,
+  },
+  tiltBarCol: {
+    width: 112,
+    gap: 4,
+    alignItems: 'flex-end',
   },
   tiltAlertPill: {
     backgroundColor: THEME.colors.critical,
     borderRadius: THEME.radius.pill,
-    paddingHorizontal: 8,
-    paddingVertical: 2,
+    paddingHorizontal: 7,
+    paddingVertical: 1.5,
   },
   tiltAlertText: {
     color: '#FFFFFF',
-    fontSize: 9,
+    fontSize: 8.5,
     fontWeight: '900',
-    letterSpacing: 0.6,
+    letterSpacing: 0.5,
   },
-  leanBadge: {
-    backgroundColor: THEME.colors.accentSurface,
-    borderColor: THEME.colors.accentBorder,
-    borderWidth: 1,
-    borderRadius: THEME.radius.pill,
-    paddingHorizontal: 9,
-    paddingVertical: 2,
+  tiltBarTrack: {
+    width: '100%',
+    height: 8,
+    borderRadius: 4,
+    backgroundColor: '#25262A',
+    justifyContent: 'center',
+    position: 'relative',
   },
-  leanBadgeAlert: {
-    backgroundColor: THEME.colors.critical,
-    borderColor: THEME.colors.critical,
+  tiltCenterMark: {
+    position: 'absolute',
+    left: '50%',
+    width: 1.5,
+    height: 12,
+    backgroundColor: 'rgba(255,255,255,0.28)',
+    marginLeft: -0.75,
   },
-  leanBadgeText: {
-    color: THEME.colors.accent,
-    fontSize: 11,
-    fontWeight: '800',
-    fontVariant: ['tabular-nums'],
+  tiltBarDot: {
+    position: 'absolute',
+    width: 10,
+    height: 10,
+    borderRadius: 5,
+    marginLeft: -5,
+    borderWidth: 1.5,
+    borderColor: '#0E0E0E',
+  },
+  tiltScaleLabels: {
+    width: '100%',
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+  },
+  tiltScaleText: {
+    color: THEME.colors.textMuted,
+    fontSize: 8.5,
+    fontWeight: '600',
   },
   stageBox: {
     height: 164,
@@ -761,9 +1024,9 @@ const styles = StyleSheet.create({
   },
   qaRow: {
     flexDirection: 'row',
-    justifyContent: 'center',
+    justifyContent: 'space-around',
     alignItems: 'center',
-    gap: 28,
+    paddingHorizontal: 8,
     marginTop: 4,
   },
   qaItem: {
@@ -793,6 +1056,14 @@ const styles = StyleSheet.create({
     shadowOpacity: 0.5,
     shadowRadius: 10,
     elevation: 9,
+  },
+  qaCircleMuted: {
+    backgroundColor: THEME.colors.critical,
+    borderColor: 'rgba(255,255,255,0.25)',
+    shadowColor: THEME.colors.critical,
+    shadowOpacity: 0.45,
+    shadowRadius: 8,
+    elevation: 8,
   },
   qaLabel: {
     color: THEME.colors.textSecondary,
