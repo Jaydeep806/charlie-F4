@@ -177,7 +177,7 @@ export const useClusterStore = create<ClusterState>((set) => ({
   speedSourceMode: 'GPS',
   liveGpsSpeedKmh: null,
   lastGpsCoords: null,
-  speedLimitKmh: 80,
+  speedLimitKmh: 0,
   tankFullRangeKm: 250,
   speedUnit: 'KMH',
   autoNightTheme: true,

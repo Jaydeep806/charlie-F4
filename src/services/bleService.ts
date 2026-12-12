@@ -226,7 +226,7 @@ function parseTelemetryPayload(
       rawCrashState === 1 || rawCrashState === 2 || rawCrashState === 3
         ? rawCrashState
         : crash === 1
-        ? 3
+        ? 2
         : 0;
 
     const crashSec =
