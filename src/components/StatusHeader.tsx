@@ -1,6 +1,5 @@
 import React from 'react';
-import { Alert, Pressable, StyleSheet, Text, View } from 'react-native';
-import Svg, { Path } from 'react-native-svg';
+import { Alert, Image, Pressable, StyleSheet, Text, View } from 'react-native';
 import { THEME } from '../constants/theme';
 import { bleService } from '../services/bleService';
 import { useClusterStore } from '../store/useClusterStore';
@@ -62,19 +61,12 @@ export const StatusHeader: React.FC<StatusHeaderProps> = ({
     <View style={styles.wrapper}>
       <View style={styles.header}>
         <View style={styles.brandRow}>
-          <View style={styles.shieldCircle}>
-            <Svg width={22} height={22} viewBox="0 0 28 28" fill="none">
-              <Path
-                d="M14 2.5L23.5 6.2V13.8C23.5 19.6 19.4 24.4 14 26C8.6 24.4 4.5 19.6 4.5 13.8V6.2L14 2.5Z"
-                fill="#FFFFFF"
-                stroke="#121212"
-                strokeWidth={1.3}
-              />
-              <Path
-                d="M8.5 9.2C12.5 8.5 16.8 9.2 20 11.5C15.8 11.2 12.8 13.4 12.2 19.5C11.2 15.2 10.6 11.8 8.5 9.2Z"
-                fill={THEME.colors.accent}
-              />
-            </Svg>
+          <View style={styles.logoBadge}>
+            <Image
+              source={require('../../assets/header-logo.png')}
+              style={styles.logoImage}
+              resizeMode="cover"
+            />
           </View>
           <View>
             <Text style={styles.brandTitle}>Charlie F4</Text>
@@ -137,13 +129,20 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     gap: 10,
   },
-  shieldCircle: {
-    width: 36,
-    height: 36,
-    borderRadius: 18,
-    backgroundColor: '#FFFFFF',
+  logoBadge: {
+    width: 38,
+    height: 38,
+    borderRadius: 12,
+    backgroundColor: '#0E1216',
+    borderWidth: 1,
+    borderColor: THEME.colors.accentBorder,
+    overflow: 'hidden',
     alignItems: 'center',
     justifyContent: 'center',
+  },
+  logoImage: {
+    width: 38,
+    height: 38,
   },
   brandTitle: {
     color: THEME.colors.textPrimary,

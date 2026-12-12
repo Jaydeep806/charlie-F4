@@ -5,6 +5,7 @@ import {
   Alert,
   Animated,
   Easing,
+  Image,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -50,8 +51,9 @@ export const DashboardScreen: React.FC = () => {
     ? 'NAV SYNC'
     : 'IDLE';
 
-  // Staggered cockpit boot-up animation (4 cards)
+  // Staggered cockpit boot-up animation (6 cards)
   const cardAnims = useRef([
+    new Animated.Value(0),
     new Animated.Value(0),
     new Animated.Value(0),
     new Animated.Value(0),
@@ -136,8 +138,48 @@ export const DashboardScreen: React.FC = () => {
       contentContainerStyle={styles.content}
       showsVerticalScrollIndicator={false}
     >
+      {/* 0. Charlie F4 Brand Emblem Card */}
+      <Animated.View style={[styles.brandCard, cardStyle(cardAnims[0])]}>
+        <View style={styles.brandCardLeft}>
+          <View style={styles.brandLogoFrame}>
+            <Image
+              source={require('../../assets/header-logo.png')}
+              style={styles.brandLogoImg}
+              resizeMode="cover"
+            />
+          </View>
+          <View style={styles.brandTextWrap}>
+            <Text style={styles.brandHeading}>CHARLIE F4</Text>
+            <Text style={styles.brandTagline}>
+              Smart Digital Cluster • ESP32-S3 Cockpit
+            </Text>
+          </View>
+        </View>
+        <View
+          style={[
+            styles.brandStatusBadge,
+            isConnected && styles.brandStatusBadgeOnline,
+          ]}
+        >
+          <View
+            style={[
+              styles.brandStatusDot,
+              isConnected && styles.brandStatusDotOnline,
+            ]}
+          />
+          <Text
+            style={[
+              styles.brandStatusText,
+              isConnected && styles.brandStatusTextOnline,
+            ]}
+          >
+            {isConnected ? 'LIVE' : 'STANDBY'}
+          </Text>
+        </View>
+      </Animated.View>
+
       {/* 1. Crash Guard Card */}
-      <Animated.View style={[styles.crashGuardCard, cardStyle(cardAnims[0])]}>
+      <Animated.View style={[styles.crashGuardCard, cardStyle(cardAnims[1])]}>
         <View style={styles.crashGuardLeft}>
           <View style={styles.crashIconBox}>
             <Svg width={20} height={20} viewBox="0 0 24 24" fill="none">
@@ -178,7 +220,7 @@ export const DashboardScreen: React.FC = () => {
       </Animated.View>
 
       {/* 2. Hero 3D Vehicle Stage Card */}
-      <Animated.View style={cardStyle(cardAnims[1])}>
+      <Animated.View style={cardStyle(cardAnims[2])}>
         <VehicleStageCard
           lean={telemetry.lean}
           pitch={telemetry.pitch}
@@ -197,7 +239,7 @@ export const DashboardScreen: React.FC = () => {
       </Animated.View>
 
       {/* 3. Signature Radial Cluster Gauge Trio (Needle Sweep + Fuel + Battery) */}
-      <Animated.View style={cardStyle(cardAnims[2])}>
+      <Animated.View style={cardStyle(cardAnims[3])}>
         <RadialClusterCard
           speed={resolvedSpeed}
           speedSourceLabel={speedSourceLabel}
@@ -210,12 +252,12 @@ export const DashboardScreen: React.FC = () => {
       </Animated.View>
 
       {/* 4. Buzzer Mute & Riding/Display Mode Switcher (Below Speed) */}
-      <Animated.View style={cardStyle(cardAnims[3])}>
+      <Animated.View style={cardStyle(cardAnims[4])}>
         <ClusterModeCard />
       </Animated.View>
 
       {/* 5. Active Navigation & Dark Vector Map Card */}
-      <Animated.View style={[styles.mapCard, cardStyle(cardAnims[4])]}>
+      <Animated.View style={[styles.mapCard, cardStyle(cardAnims[5])]}>
         <View style={styles.mapCardHeader}>
           <NavArrow direction={activeNav.direction} size={22} />
           <View style={styles.mapHeaderText}>
@@ -315,6 +357,91 @@ const styles = StyleSheet.create({
     padding: 14,
     gap: 12,
     paddingBottom: 24,
+  },
+  brandCard: {
+    backgroundColor: THEME.colors.surface,
+    borderColor: THEME.colors.accentBorder,
+    borderTopColor: 'rgba(200, 230, 74, 0.28)',
+    borderWidth: 1,
+    borderRadius: THEME.radius.card,
+    paddingHorizontal: 14,
+    paddingVertical: 11,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    shadowColor: '#000000',
+    shadowOffset: { width: 0, height: 8 },
+    shadowOpacity: 0.45,
+    shadowRadius: 14,
+    elevation: 7,
+  },
+  brandCardLeft: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    flex: 1,
+  },
+  brandLogoFrame: {
+    width: 48,
+    height: 48,
+    borderRadius: 14,
+    backgroundColor: '#0A0D12',
+    borderWidth: 1,
+    borderColor: THEME.colors.accentBorder,
+    overflow: 'hidden',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  brandLogoImg: {
+    width: 48,
+    height: 48,
+  },
+  brandTextWrap: {
+    flex: 1,
+  },
+  brandHeading: {
+    color: THEME.colors.textPrimary,
+    fontSize: 16,
+    fontWeight: '900',
+    letterSpacing: 1.2,
+  },
+  brandTagline: {
+    color: THEME.colors.textSecondary,
+    fontSize: 10.5,
+    marginTop: 2,
+  },
+  brandStatusBadge: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: THEME.radius.pill,
+    backgroundColor: THEME.colors.surfaceElevated,
+    borderWidth: 1,
+    borderColor: THEME.colors.border,
+  },
+  brandStatusBadgeOnline: {
+    backgroundColor: THEME.colors.accentSurface,
+    borderColor: THEME.colors.accentBorder,
+  },
+  brandStatusDot: {
+    width: 7,
+    height: 7,
+    borderRadius: 3.5,
+    backgroundColor: THEME.colors.textMuted,
+  },
+  brandStatusDotOnline: {
+    backgroundColor: THEME.colors.accent,
+  },
+  brandStatusText: {
+    color: THEME.colors.textSecondary,
+    fontSize: 10,
+    fontWeight: '800',
+    letterSpacing: 0.8,
+  },
+  brandStatusTextOnline: {
+    color: THEME.colors.accent,
   },
   crashGuardCard: {
     backgroundColor: THEME.colors.surface,

@@ -111,14 +111,14 @@ export const VehicleStageCard: React.FC<VehicleStageCardProps> = ({
     Animated.parallel([
       Animated.spring(rollAnim, {
         toValue: effectiveRoll,
-        friction: 7,
-        tension: 60,
+        friction: 16,
+        tension: 220,
         useNativeDriver: true,
       }),
       Animated.spring(pitchAnim, {
         toValue: effectivePitch,
-        friction: 7,
-        tension: 60,
+        friction: 16,
+        tension: 220,
         useNativeDriver: true,
       }),
     ]).start();

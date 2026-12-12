@@ -6,6 +6,7 @@
 #include <BLEUtils.h>
 #include <BLE2902.h>
 #include <Preferences.h>
+#include <stdlib.h>
 
 #define PROJECT_NAME   "charlie_F4"
 #define BUILT_BY_1     "Jaydeep Kumar, Jay Srivastav"
@@ -69,7 +70,7 @@ const float G = 9.80665f;
 const float MAHONY_KP = 1.0f;
 const float MAHONY_KI = 0.002f;
 const float PHONE_SPEED_GAIN = 0.6f;
-const unsigned long PHONE_SPEED_TIMEOUT_MS = 3000;
+const unsigned long PHONE_SPEED_TIMEOUT_MS = 5000;
 const unsigned long LONG_PRESS_MS = 700;
 
 const int BIKE_DIAL_CX = 240;
@@ -144,11 +145,15 @@ int routeCount = 0;
 volatile int currentSpeed = 0;
 float displaySpeed = 0.0f;
 int prevSpeed = -1;
+int lastRenderedSpeedSource = -1;
 
 volatile bool bleSpeedActive = false;
 volatile bool newPhoneSpeed = false;
 volatile float phoneSpeedMps = 0.0f;
 volatile unsigned long phoneSpeedMs = 0;
+volatile bool phoneGpsSpeedMode = false;
+volatile bool resetSpeedRequested = false;
+portMUX_TYPE speedMux = portMUX_INITIALIZER_UNLOCKED;
 
 float q0 = 1, q1 = 0, q2 = 0, q3 = 0;
 float gyroBias[3] = {0, 0, 0};
@@ -156,17 +161,21 @@ float accelBias[3] = {0, 0, 0};
 float fwdVec[3] = {1, 0, 0};
 float eInt[3] = {0, 0, 0};
 float vFwd = 0.0f;
-float aFwdPrev = 0.0f;
-int restCount = 0;
+float prevAccelFwd = 0.0f;
+float prevLeanDeg = 0.0f;
+float prevPitchDeg = 0.0f;
+float filteredRollDeg = 0.0f;
+float filteredPitchDeg = 0.0f;
+int stationaryCount = 0;
 int crashCount = 0;
 int imuFailCount = 0;
 
 #define DEBUG_IMU 1
 const int   STILL_WIN = 40;
-const int   STILL_HOLD_SAMPLES = 10;
-const float STILL_ACC_STD_G = 0.020f;
-const float STILL_GYRO_RAD  = 0.04f;
-const float STILL_DEV_G     = 0.04f;
+const int   STILL_HOLD_SAMPLES = 20;
+const float STILL_ACC_STD_G = 0.025f;
+const float STILL_GYRO_RAD  = 0.07f;
+const float STILL_DEV_G     = 0.05f;
 float winA[STILL_WIN][3];
 float winW[STILL_WIN];
 int winIdx = 0, winFill = 0;
@@ -368,7 +377,13 @@ void calibrateIMU() {
   q0 = cr*cp; q1 = sr*cp; q2 = cr*sp; q3 = -sr*sp;
 
   eInt[0] = eInt[1] = eInt[2] = 0;
-  vFwd = 0; aFwdPrev = 0; restCount = 0; crashCount = 0;
+  filteredRollDeg = roll * 180.0f / PI;
+  filteredPitchDeg = pitch * 180.0f / PI;
+  leanAngle = filteredRollDeg;
+  pitchAngle = filteredPitchDeg;
+  prevLeanDeg = leanAngle;
+  prevPitchDeg = pitchAngle;
+  vFwd = 0; prevAccelFwd = 0; stationaryCount = 0; crashCount = 0;
   winFill = 0; winIdx = 0;
 }
 
@@ -429,78 +444,125 @@ bool isStationary(const float gv[3]) {
   return (stillStd < STILL_ACC_STD_G) && (stillGyro < STILL_GYRO_RAD) && (stillDev < STILL_DEV_G);
 }
 
+bool getPhoneGpsState(float &speedMps, bool &fresh, bool &isNew, bool consumeNew) {
+  bool selected;
+  portENTER_CRITICAL(&speedMux);
+  selected = phoneGpsSpeedMode;
+  speedMps = phoneSpeedMps;
+  fresh = bleSpeedActive && (millis() - phoneSpeedMs < PHONE_SPEED_TIMEOUT_MS);
+  if (!fresh) bleSpeedActive = false;
+  isNew = newPhoneSpeed;
+  if (consumeNew) newPhoneSpeed = false;
+  portEXIT_CRITICAL(&speedMux);
+  return selected;
+}
+
+bool getPhoneGpsStatus(bool &fresh) {
+  bool selected;
+  portENTER_CRITICAL(&speedMux);
+  selected = phoneGpsSpeedMode;
+  fresh = bleSpeedActive && (millis() - phoneSpeedMs < PHONE_SPEED_TIMEOUT_MS);
+  if (!fresh) bleSpeedActive = false;
+  portEXIT_CRITICAL(&speedMux);
+  return selected;
+}
+
 void updateSpeed(float dt) {
+  float gpsSpeedMps = 0.0f;
+  bool gpsFresh = false;
+  bool newGpsSpeed = false;
+  bool usePhoneGps = getPhoneGpsState(gpsSpeedMps, gpsFresh, newGpsSpeed, true);
+
+  if (resetSpeedRequested) {
+    portENTER_CRITICAL(&speedMux);
+    resetSpeedRequested = false;
+    portEXIT_CRITICAL(&speedMux);
+    vFwd = 0.0f;
+    prevAccelFwd = 0.0f;
+    stationaryCount = 0;
+    winFill = 0;
+    winIdx = 0;
+  }
+
   float a[3], w[3];
   if (!readIMU(a, w)) {
     if (++imuFailCount > 50) mpuReady = false;
-    return;
-  }
-  imuFailCount = 0;
-
-  mahonyUpdate(a, w, dt);
-
-  float gv[3] = {
-    2*(q1*q3 - q0*q2),
-    2*(q0*q1 + q2*q3),
-    q0*q0 - q1*q1 - q2*q2 + q3*q3
-  };
-
-  leanAngle = -atan2f(gv[0], gv[2]) * 180.0f / PI;
-  pitchAngle = -atan2f(gv[1], gv[2]) * 180.0f / PI;
-  float aMag = sqrtf(a[0]*a[0] + a[1]*a[1] + a[2]*a[2]);
-  gForce = aMag;
-
-  float lin[3];
-  for (int k = 0; k < 3; k++) lin[k] = (a[k] - gv[k] - accelBias[k]) * G;
-
-  float aFwd = lin[0]*fwdVec[0] + lin[1]*fwdVec[1] + lin[2]*fwdVec[2];
-
-  bool phoneFresh = bleSpeedActive && (millis() - phoneSpeedMs < PHONE_SPEED_TIMEOUT_MS);
-
-  float wMag = sqrtf(w[0]*w[0] + w[1]*w[1] + w[2]*w[2]);
-  pushStillWindow(a, wMag);
-  bool still;
-  if (phoneFresh) still = (phoneSpeedMps < 0.5f) && (wMag < 0.08f);
-  else            still = isStationary(gv);
-  restCount = still ? restCount + 1 : 0;
-  float aFwdRaw = aFwd;
-
-  if (restCount > STILL_HOLD_SAMPLES) {
-    vFwd = 0; aFwdPrev = 0;
-    for (int k = 0; k < 3; k++) {
-      gyroBias[k]  += 0.002f * w[k];
-      accelBias[k] += 0.01f * ((a[k] - gv[k]) - accelBias[k]);
-    }
+    if (!usePhoneGps) return;
   } else {
-    if (fabsf(aFwd) < 0.10f) aFwd = 0;
-    vFwd += 0.5f * (aFwdPrev + aFwd) * dt;
-    aFwdPrev = aFwd;
-  }
+    imuFailCount = 0;
+
+    mahonyUpdate(a, w, dt);
+
+    float gv[3] = {
+      2*(q1*q3 - q0*q2),
+      2*(q0*q1 + q2*q3),
+      q0*q0 - q1*q1 - q2*q2 + q3*q3
+    };
+
+    leanAngle = -atan2f(gv[0], gv[2]) * 180.0f / PI;
+    pitchAngle = -atan2f(gv[1], gv[2]) * 180.0f / PI;
+
+    float aMag = sqrtf(a[0]*a[0] + a[1]*a[1] + a[2]*a[2]);
+    gForce = aMag;
+
+    if (fabsf(leanAngle) > CRASH_LEAN_DEG || aMag > CRASH_G_THRESHOLD) crashCount++;
+    else crashCount = 0;
+    if (crashCount >= CRASH_CONFIRM_SAMPLES && !crashAlert) {
+      crashAlert = true;
+      staticUiDrawn = false;
+      triggerBeep(400);
+    }
+
+    if (!usePhoneGps) {
+      float lin[3];
+      for (int k = 0; k < 3; k++) lin[k] = (a[k] - gv[k] - accelBias[k]) * G;
+      float aFwd = lin[0]*fwdVec[0] + lin[1]*fwdVec[1] + lin[2]*fwdVec[2];
+
+      float wMag = sqrtf(w[0]*w[0] + w[1]*w[1] + w[2]*w[2]);
+      pushStillWindow(a, wMag);
+      bool still = isStationary(gv);
+      stationaryCount = still ? stationaryCount + 1 : 0;
+
+      if (stationaryCount >= STILL_HOLD_SAMPLES) {
+        vFwd = 0.0f;
+        prevAccelFwd = 0.0f;
+        for (int k = 0; k < 3; k++) {
+          gyroBias[k] += 0.002f * w[k];
+          accelBias[k] += 0.01f * ((a[k] - gv[k]) - accelBias[k]);
+        }
+      } else {
+        if (fabsf(aFwd) < 0.25f) aFwd = 0.0f;
+        vFwd += 0.5f * (prevAccelFwd + aFwd) * dt;
+        prevAccelFwd = aFwd;
+      }
 
 #if DEBUG_IMU
-  static int dbgCnt = 0;
-  if (++dbgCnt >= 25) {
-    dbgCnt = 0;
-    Serial.printf("aFwd=%6.2f m/s2  std=%.4f g  dev=%.3f g  gyro=%.3f rad/s  still=%d  v=%5.1f km/h\n",
-                  aFwdRaw, stillStd, stillDev, stillGyro, still ? 1 : 0, vFwd * 3.6f);
-  }
+      static int dbgCnt = 0;
+      if (++dbgCnt >= 25) {
+        dbgCnt = 0;
+        Serial.printf("roll=%6.1f  pitch=%6.1f  g=%.2f  aFwd=%+.2f  st=%d  v=%5.1f km/h\n",
+                      leanAngle, pitchAngle, aMag, aFwd, stationaryCount, vFwd * 3.6f);
+      }
 #endif
+    }
+  }
 
-  if (newPhoneSpeed) {
-    newPhoneSpeed = false;
-    vFwd += PHONE_SPEED_GAIN * (phoneSpeedMps - vFwd);
+  if (usePhoneGps) {
+    if (gpsFresh) {
+      if (newGpsSpeed) {
+        vFwd += PHONE_SPEED_GAIN * (gpsSpeedMps - vFwd);
+      } else {
+        vFwd += (1.0f - expf(-6.0f * dt)) * (gpsSpeedMps - vFwd);
+      }
+    } else {
+      vFwd = 0.0f;
+    }
+    prevAccelFwd = 0.0f;
+    stationaryCount = 0;
   }
 
   vFwd = constrain(vFwd, 0.0f, 38.88f);
   currentSpeed = constrain((int)roundf(vFwd * 3.6f), 0, 140);
-
-  if (fabsf(leanAngle) > CRASH_LEAN_DEG || fabsf(pitchAngle) > CRASH_LEAN_DEG || aMag > CRASH_G_THRESHOLD) crashCount++;
-  else crashCount = 0;
-  if (crashCount >= CRASH_CONFIRM_SAMPLES && !crashAlert) {
-    crashAlert = true;
-    staticUiDrawn = false;
-    triggerBeep(400);
-  }
 }
 
 void imuTask(void *param) {
@@ -512,7 +574,7 @@ void imuTask(void *param) {
     float dt = (nowUs - prevUs) / 1e6f;
     prevUs = nowUs;
     if (dt <= 0.0f || dt > 0.1f) dt = 0.008f;
-    if (mpuReady) updateSpeed(dt);
+    updateSpeed(dt);
   }
 }
 
@@ -535,6 +597,51 @@ void parseRoutePoints(const String &pointsStr) {
   }
 }
 
+bool parseSpeedKmh(const String &value, float &speedKmh) {
+  String input = value;
+  input.trim();
+  if (input.length() == 0) return false;
+
+  const char *start = input.c_str();
+  char *end = nullptr;
+  float parsed = strtof(start, &end);
+  while (*end == ' ' || *end == '\t') end++;
+  if (end == start || *end != '\0' || !isfinite(parsed) || parsed < 0.0f || parsed > 140.0f) {
+    return false;
+  }
+  speedKmh = parsed;
+  return true;
+}
+
+void acceptPhoneGpsSpeed(float speedKmh) {
+  portENTER_CRITICAL(&speedMux);
+  phoneSpeedMps = speedKmh / 3.6f;
+  phoneSpeedMs = millis();
+  bleSpeedActive = true;
+  newPhoneSpeed = true;
+  portEXIT_CRITICAL(&speedMux);
+}
+
+void setPhoneGpsSpeedMode(bool enabled) {
+  bool changed;
+  portENTER_CRITICAL(&speedMux);
+  changed = (phoneGpsSpeedMode != enabled);
+  if (changed) {
+    phoneGpsSpeedMode = enabled;
+    bleSpeedActive = false;
+    newPhoneSpeed = false;
+    resetSpeedRequested = true;
+  }
+  portEXIT_CRITICAL(&speedMux);
+  if (!changed) return;
+
+  currentSpeed = 0;
+  staticUiDrawn = false;
+  prefs.begin("cluster", false);
+  prefs.putBool("gpsSpeed", enabled);
+  prefs.end();
+}
+
 void applyNavFields(const String &dirStr, const String &distStr, const String &streetStr, bool hasSpeed, const String &spdStr) {
   navDir = dirStr;
   navDir.trim();
@@ -545,14 +652,13 @@ void applyNavFields(const String &dirStr, const String &distStr, const String &s
   navStreet.trim();
   if (navDir == "READY") {
     routeCount = 0;
-    bleSpeedActive = false;
-    newPhoneSpeed = false;
-  } else if (hasSpeed && spdStr.length() > 0) {
-    int kmh = constrain(spdStr.toInt(), 0, 140);
-    phoneSpeedMps = kmh / 3.6f;
-    phoneSpeedMs = millis();
-    bleSpeedActive = true;
-    newPhoneSpeed = true;
+  } else if (hasSpeed) {
+    float speedKmh;
+    if (parseSpeedKmh(spdStr, speedKmh)) {
+      acceptPhoneGpsSpeed(speedKmh);
+    } else {
+      Serial.printf("Invalid navigation speed: %s\n", spdStr.c_str());
+    }
   }
 }
 
@@ -569,6 +675,29 @@ void triggerNavBeepIfChanged(const String &prevDir, const String &prevStreet) {
 }
 
 void parseNavigationPayload(const String &payload) {
+  // Phone commands: SPEEDSRC|GPS, SPEEDSRC|IMU, and SPEED|<km/h>.
+  if (payload.startsWith("SPEEDSRC|")) {
+    String source = payload.substring(9);
+    source.trim();
+    source.toUpperCase();
+    if (source == "GPS") {
+      setPhoneGpsSpeedMode(true);
+    } else if (source == "IMU") {
+      setPhoneGpsSpeedMode(false);
+    } else {
+      Serial.printf("Invalid speed source: %s\n", source.c_str());
+    }
+    return;
+  }
+  if (payload.startsWith("SPEED|")) {
+    float speedKmh;
+    if (parseSpeedKmh(payload.substring(6), speedKmh)) {
+      acceptPhoneGpsSpeed(speedKmh);
+    } else {
+      Serial.printf("Invalid GPS speed: %s\n", payload.c_str());
+    }
+    return;
+  }
   if (payload.startsWith("THEME|")) {
     pendingTheme = payload.substring(6).toInt();
     return;
@@ -632,8 +761,14 @@ class ClusterServerCallbacks : public BLEServerCallbacks {
   }
   void onDisconnect(BLEServer *pServer) override {
     bleConnected = false;
+    bool gpsSelected;
+    portENTER_CRITICAL(&speedMux);
+    gpsSelected = phoneGpsSpeedMode;
     bleSpeedActive = false;
     newPhoneSpeed = false;
+    if (gpsSelected) resetSpeedRequested = true;
+    portEXIT_CRITICAL(&speedMux);
+    if (gpsSelected) currentSpeed = 0;
     routeCount = 0;
     navDir = "READY";
     navDist = "--";
@@ -835,6 +970,19 @@ void drawCenterSpeed(int spd) {
   tft.drawString("km/h", BIKE_DIAL_CX, BIKE_DIAL_CY + 14, 1);
 }
 
+void drawSpeedSourceIndicator(bool force = false) {
+  bool gpsFresh;
+  bool gpsSelected = getPhoneGpsStatus(gpsFresh);
+  int status = gpsSelected ? (gpsFresh ? 2 : 3) : 1;
+  if (!force && status == lastRenderedSpeedSource) return;
+
+  tft.fillRect(292, 4, 68, 22, TFT_BLACK);
+  tft.setTextDatum(MR_DATUM);
+  tft.setTextColor(status == 1 ? T->primary : (status == 2 ? TFT_GREEN : TFT_ORANGE), TFT_BLACK);
+  tft.drawString(status == 1 ? "IMU" : (status == 2 ? "GPS" : "GPS?"), 358, 15, 2);
+  lastRenderedSpeedSource = status;
+}
+
 void drawStatusIndicators() {
   tft.setTextDatum(ML_DATUM);
   tft.fillRect(10, 4, 120, 22, TFT_BLACK);
@@ -853,10 +1001,12 @@ void drawStatusIndicators() {
   tft.setTextColor(T->dim, TFT_BLACK);
   tft.drawString(T->name, 240, 15, 2);
 
+  drawSpeedSourceIndicator(true);
   tft.setTextDatum(MR_DATUM);
-  tft.fillRect(320, 4, 154, 22, TFT_BLACK);
-  tft.setTextColor(TFT_GREEN, TFT_BLACK);
-  tft.drawString("(N)", 365, 15, 2);
+  tft.fillRect(360, 4, 34, 22, TFT_BLACK);
+  tft.setTextColor(T->dim, TFT_BLACK);
+  tft.drawString("(N)", 390, 15, 2);
+  tft.fillRect(396, 4, 78, 22, TFT_BLACK);
   tft.setTextColor(bleConnected ? T->primary : TFT_ORANGE, TFT_BLACK);
   tft.drawString(bleConnected ? "BLE ON" : "BLE WAIT", 468, 15, 2);
 }
@@ -1183,6 +1333,9 @@ void handleButton() {
 
 void sendBleTelemetry() {
   if (!bleConnected || pTelemChar == nullptr) return;
+  bool gpsFresh;
+  bool gpsSelected = getPhoneGpsStatus(gpsFresh);
+  String speedSource = gpsSelected ? "GPS" : "IMU";
   String json = "{\"fuel\":" + String(fuelPct) +
                 ",\"batt\":" + String(batteryVolts, 1) +
                 ",\"battPct\":" + String(batteryPct) +
@@ -1190,6 +1343,8 @@ void sendBleTelemetry() {
                 ",\"lean\":" + String((int)round(leanAngle)) +
                 ",\"pitch\":" + String((int)round(pitchAngle)) +
                 ",\"speed\":" + String(currentSpeed) +
+                ",\"speedSource\":\"" + speedSource + "\"" +
+                ",\"gpsFresh\":" + String(gpsFresh ? 1 : 0) +
                 ",\"theme\":" + String(themeIdx) +
                 ",\"muted\":" + String(buzzerMuted ? 1 : 0) +
                 ",\"mode\":" + String(uiMode) +
@@ -1240,6 +1395,7 @@ void setup() {
 
   prefs.begin("cluster", true);
   uint8_t savedTheme = prefs.getUChar("theme", 0);
+  phoneGpsSpeedMode = prefs.getBool("gpsSpeed", false);
   prefs.end();
   applyTheme(savedTheme, false);
 
@@ -1270,9 +1426,7 @@ void setup() {
   triggerBeep(100);
   runStartupSweep();
 
-  if (mpuReady) {
-    xTaskCreatePinnedToCore(imuTask, "imu", 4096, nullptr, 2, nullptr, 1);
-  }
+  xTaskCreatePinnedToCore(imuTask, "imu", 4096, nullptr, 2, nullptr, 1);
 }
 
 void loop() {
@@ -1324,6 +1478,7 @@ void loop() {
   }
 
   handleButton();
+  drawSpeedSourceIndicator();
 
   if (now - lastSensorMs >= 40) {
     lastSensorMs = now;
@@ -1351,8 +1506,24 @@ void loop() {
     }
   }
 
-  if (now - lastBleMs >= 1000) {
+  static int lastSentLean = 999;
+  static int lastSentPitch = 999;
+  static int lastSentSpeed = -1;
+  static bool lastSentCrash = false;
+  int curLeanInt = (int)round(leanAngle);
+  int curPitchInt = (int)round(pitchAngle);
+  bool fastChanged = bleConnected && (
+    abs(curLeanInt - lastSentLean) >= 2 ||
+    abs(curPitchInt - lastSentPitch) >= 2 ||
+    currentSpeed != lastSentSpeed ||
+    crashAlert != lastSentCrash
+  );
+  if ((now - lastBleMs >= 1000) || (fastChanged && now - lastBleMs >= 80)) {
     lastBleMs = now;
+    lastSentLean = curLeanInt;
+    lastSentPitch = curPitchInt;
+    lastSentSpeed = currentSpeed;
+    lastSentCrash = crashAlert;
     sendBleTelemetry();
   }
 }

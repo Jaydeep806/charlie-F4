@@ -43,6 +43,7 @@ let isScanningActive = false;
 let scanEpoch = 0;
 let connectEpoch = 0;
 let navTxEpoch = 0;
+let lastRxLogMs = 0;
 let writeQueue: Promise<boolean> = Promise.resolve(true);
 let scanDirty = false;
 const scanBuffer = new Map<string, ScannedDevice>();
@@ -248,7 +249,11 @@ function handleTelemetryNotification(
   }
 
   store.updateTelemetry(telemetry);
-  store.appendLog('RX', decoded.replace(/\0/g, '').trim());
+  const nowMs = Date.now();
+  if (telemetry.crash === 1 || nowMs - lastRxLogMs >= 900) {
+    lastRxLogMs = nowMs;
+    store.appendLog('RX', decoded.replace(/\0/g, '').trim());
+  }
 }
 
 async function verifyClusterCharacteristics(device: Device): Promise<boolean> {
