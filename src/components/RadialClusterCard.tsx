@@ -13,13 +13,24 @@ import Svg, {
 } from 'react-native-svg';
 import { MAP_BOUNDS } from '../constants/ble';
 import { THEME } from '../constants/theme';
+import {
+  convertDistanceForUnit,
+  convertSpeedForUnit,
+  getDistanceUnitLabel,
+  getSpeedUnitLabel,
+} from '../services/mapUtils';
+import { SpeedUnit } from '../types/cluster';
 
 const AnimatedPath = Animated.createAnimatedComponent(Path);
 
 interface RadialClusterCardProps {
   speed: number;
   speedSourceLabel: string;
+  unit?: SpeedUnit;
+  speedLimit?: number;
+  overspeed?: boolean;
   fuel: number;
+  dte?: number | null;
   batt: number;
   battPct: number;
   charging?: 0 | 1;
@@ -47,7 +58,11 @@ function polarToCartesian(cx: number, cy: number, r: number, angleDeg: number) {
 export const RadialClusterCard: React.FC<RadialClusterCardProps> = ({
   speed,
   speedSourceLabel,
+  unit = 'KMH',
+  speedLimit = 0,
+  overspeed = false,
   fuel,
+  dte = null,
   batt,
   battPct,
   charging = 0,
@@ -66,6 +81,12 @@ export const RadialClusterCard: React.FC<RadialClusterCardProps> = ({
   const battAnim = useRef(new Animated.Value(clampedBattPct)).current;
 
   const [displaySpeed, setDisplaySpeed] = useState(Math.round(clampedSpeed));
+  const shownSpeedVal = convertSpeedForUnit(displaySpeed, unit);
+  const shownLimit = speedLimit > 0 ? convertSpeedForUnit(speedLimit, unit) : 0;
+  const shownDte =
+    dte !== null ? Math.round(convertDistanceForUnit(dte, unit)) : null;
+  const speedUnitLbl = getSpeedUnitLabel(unit);
+  const distUnitLbl = getDistanceUnitLabel(unit);
   const prevConnectedRef = useRef(false);
   const hasSweptRef = useRef(false);
 
@@ -218,16 +239,31 @@ export const RadialClusterCard: React.FC<RadialClusterCardProps> = ({
     return { arcPath: d, ticks: generated };
   }, []);
 
-  const speedColor =
-    clampedSpeed > 105 ? THEME.colors.warning : THEME.colors.accent;
+  const isOverspeed =
+    overspeed || (speedLimit > 0 && clampedSpeed > speedLimit);
+
+  const speedColor = isOverspeed
+    ? THEME.colors.critical
+    : clampedSpeed > 105
+    ? THEME.colors.warning
+    : THEME.colors.accent;
 
   return (
     <View style={styles.card}>
       {/* Header Row */}
       <View style={styles.headerRow}>
         <Text style={styles.sectionLabel}>DIGITAL CLUSTER</Text>
-        <View style={styles.sourcePill}>
-          <Text style={styles.sourcePillText}>{speedSourceLabel}</Text>
+        <View style={styles.headerBadges}>
+          {isOverspeed && (
+            <View style={styles.overspeedPill}>
+              <Text style={styles.overspeedPillText}>
+                {shownLimit > 0 ? `OVER ${shownLimit}` : 'OVERSPEED'}
+              </Text>
+            </View>
+          )}
+          <View style={styles.sourcePill}>
+            <Text style={styles.sourcePillText}>{speedSourceLabel}</Text>
+          </View>
         </View>
       </View>
 
@@ -294,10 +330,16 @@ export const RadialClusterCard: React.FC<RadialClusterCardProps> = ({
           </View>
           <Text style={styles.miniLabel}>Fuel</Text>
           <Text style={styles.miniValue}>{clampedFuel}%</Text>
-          {isLowFuel && (
+          {isLowFuel ? (
             <View style={styles.lowFuelBadge}>
               <Text style={styles.lowFuelText}>LOW FUEL</Text>
             </View>
+          ) : (
+            dte !== null && (
+              <Text style={styles.miniSub}>
+                ~{shownDte} {distUnitLbl}
+              </Text>
+            )
           )}
         </View>
 
@@ -363,7 +405,9 @@ export const RadialClusterCard: React.FC<RadialClusterCardProps> = ({
               d={arcPath}
               fill="none"
               stroke={
-                clampedSpeed > 105
+                isOverspeed
+                  ? 'rgba(255, 59, 48, 0.28)'
+                  : clampedSpeed > 105
                   ? 'rgba(255, 179, 0, 0.24)'
                   : 'rgba(200, 245, 38, 0.24)'
               }
@@ -397,7 +441,11 @@ export const RadialClusterCard: React.FC<RadialClusterCardProps> = ({
               {/* Soft needle glow */}
               <Polygon
                 points={`${CX + 38},${CY - 3.5} ${CX + 79},${CY} ${CX + 38},${CY + 3.5}`}
-                fill="rgba(200, 245, 38, 0.28)"
+                fill={
+                  isOverspeed
+                    ? 'rgba(255, 59, 48, 0.30)'
+                    : 'rgba(200, 245, 38, 0.28)'
+                }
               />
               {/* Sharp illuminated needle pointer */}
               <Polygon
@@ -408,9 +456,29 @@ export const RadialClusterCard: React.FC<RadialClusterCardProps> = ({
           </Animated.View>
 
           {/* Inner 3D Recessed Digital Hub */}
-          <View style={styles.hubCircle} pointerEvents="none">
-            <Text style={styles.speedNum}>{displaySpeed}</Text>
-            <Text style={styles.speedUnit}>Km/h</Text>
+          <View
+            style={[
+              styles.hubCircle,
+              isOverspeed && { borderColor: THEME.colors.critical },
+            ]}
+            pointerEvents="none"
+          >
+            <Text
+              style={[
+                styles.speedNum,
+                isOverspeed && { color: THEME.colors.critical },
+              ]}
+            >
+              {shownSpeedVal}
+            </Text>
+            <Text
+              style={[
+                styles.speedUnit,
+                isOverspeed && { color: THEME.colors.critical },
+              ]}
+            >
+              {isOverspeed ? 'LIMIT' : speedUnitLbl}
+            </Text>
           </View>
         </View>
 
@@ -649,5 +717,31 @@ const styles = StyleSheet.create({
     color: THEME.colors.textSecondary,
     fontSize: 10,
     fontWeight: '600',
+  },
+  miniSub: {
+    color: THEME.colors.textSecondary,
+    fontSize: 9.5,
+    fontWeight: '700',
+    marginTop: 2,
+    fontVariant: ['tabular-nums'],
+  },
+  headerBadges: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  overspeedPill: {
+    backgroundColor: THEME.colors.criticalDim,
+    borderColor: THEME.colors.critical,
+    borderWidth: 1,
+    borderRadius: 6,
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+  },
+  overspeedPillText: {
+    color: THEME.colors.critical,
+    fontSize: 9,
+    fontWeight: '900',
+    letterSpacing: 0.6,
   },
 });

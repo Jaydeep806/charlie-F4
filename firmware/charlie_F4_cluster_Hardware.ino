@@ -6,6 +6,9 @@
 #include <BLEUtils.h>
 #include <BLE2902.h>
 #include <Preferences.h>
+#include <WiFi.h>
+#include <WebServer.h>
+#include <Update.h>
 #include <stdlib.h>
 
 #define PROJECT_NAME   "charlie_F4"
@@ -61,8 +64,13 @@ const float CHG_FALL_MARGIN_V = 0.05f;
 const unsigned long CHG_ANIM_MS = 250;
 
 const float CRASH_LEAN_DEG = 55.0f;
+const float CRASH_HOLD_LEAN_DEG = 45.0f;
 const float CRASH_G_THRESHOLD = 2.8f;
 const int   CRASH_CONFIRM_SAMPLES = 5;
+const unsigned long CRASH_VERIFY_MS = 5000;
+const unsigned long CRASH_COUNTDOWN_MS = 15000;
+const unsigned long OVERSPEED_CHIRP_MS = 2000;
+const unsigned long ALERT_BANNER_MS = 4000;
 
 const float FWD_REF[3] = {1.0f, 0.0f, 0.0f};
 
@@ -125,10 +133,103 @@ volatile bool hasPendingNavPayload = false;
 TFT_eSPI tft = TFT_eSPI();
 BLECharacteristic *pTelemChar = nullptr;
 
+enum CrashState : uint8_t {
+  CRASH_NONE = 0,
+  CRASH_VERIFY = 1,
+  CRASH_COUNTDOWN = 2,
+  CRASH_SOS = 3
+};
+
+portMUX_TYPE crashMux = portMUX_INITIALIZER_UNLOCKED;
 uint8_t mpuAddr = 0;
 bool bleConnected = false;
 bool mpuReady = false;
+volatile uint8_t crashState = CRASH_NONE;
 volatile bool crashAlert = false;
+volatile int crashCountdownSec = 0;
+volatile bool pendingCrashAck = false;
+volatile bool pendingCrashTest = false;
+unsigned long crashVerifyStartMs = 0;
+unsigned long crashVerifyStillStartMs = 0;
+unsigned long crashUprightStartMs = 0;
+unsigned long crashCountdownStartMs = 0;
+unsigned long lastCrashBeepMs = 0;
+int prevRenderedCrashSec = -1;
+uint8_t prevRenderedCrashState = 255;
+
+int speedLimitKmh = 80;
+volatile int pendingSpeedLimit = -1;
+bool prevOverspeed = false;
+unsigned long lastOverspeedBeepMs = 0;
+
+bool lowFuelAlerted = false;
+bool lowBattAlerted = false;
+String activeAlertBanner = "";
+unsigned long alertBannerUntilMs = 0;
+bool prevAlertBannerVisible = false;
+
+double odoKm = 0.0;
+double lastSavedOdoKm = 0.0;
+double nextServiceOdoKm = 1000.0;
+float tripAKm = 0.0f;
+float tripBKm = 0.0f;
+unsigned long rideMovingMs = 0;
+int maxTripSpeed = 0;
+unsigned long lastTripTickMs = 0;
+unsigned long stopIdleStartMs = 0;
+
+float smoothFuelPct = 0.0f;
+bool fuelSmoothInit = false;
+float estFullRangeKm = 250.0f;
+int dteKm = 0;
+
+float maxLeanLeftDeg = 0.0f;
+float maxLeanRightDeg = 0.0f;
+int slopePct = 0;
+
+int ridingScore = 100;
+unsigned long lastAccelEventMs = 0;
+unsigned long lastBrakeEventMs = 0;
+unsigned long lastCornerEventMs = 0;
+unsigned long lastSmoothBonusMs = 0;
+
+float minStartupVolts = 99.0f;
+bool battWeak = false;
+bool battHealthInit = false;
+
+volatile bool pendingTripResetA = false;
+volatile bool pendingTripResetB = false;
+volatile bool pendingLeanReset = false;
+volatile bool pendingSvcReset = false;
+volatile int pendingTankRangeKm = -1;
+unsigned long lastInsightsUiMs = 0;
+
+bool useMph = false;
+volatile int pendingUnitMph = -1;
+bool autoNightTheme = true;
+uint8_t dayThemeIdx = 0;
+volatile int pendingAutoNight = -1;
+volatile int pendingClockHour = -1;
+
+int navDistMeters = -1;
+int navStepMaxMeters = 300;
+bool turnNowAlerted = false;
+
+String popupTitle = "";
+String popupBody = "";
+unsigned long popupUntilMs = 0;
+bool prevPopupVisible = false;
+bool popupDrawn = false;
+
+WebServer otaServer(80);
+bool otaModeActive = false;
+volatile bool pendingOtaStart = false;
+String pendingOtaSsid = "";
+String pendingOtaPass = "";
+String otaNetStr = "";
+String otaUrlStr = "";
+int otaLastPct = -1;
+
 volatile bool staticUiDrawn = false;
 bool navDirty = true;
 bool prevBlinkState = false;
@@ -238,6 +339,240 @@ void triggerBeep(unsigned long durationMs) {
   }
   digitalWrite(BUZZER_PIN, HIGH);
   buzzerOffMs = millis() + durationMs;
+}
+
+void showAlertBanner(const String &msg) {
+  activeAlertBanner = msg;
+  alertBannerUntilMs = millis() + ALERT_BANNER_MS;
+  navDirty = true;
+}
+
+void resetCrashState() {
+  portENTER_CRITICAL(&crashMux);
+  crashState = CRASH_NONE;
+  crashAlert = false;
+  crashCountdownSec = 0;
+  crashCount = 0;
+  crashVerifyStartMs = 0;
+  crashVerifyStillStartMs = 0;
+  crashUprightStartMs = 0;
+  crashCountdownStartMs = 0;
+  portEXIT_CRITICAL(&crashMux);
+  prevRenderedCrashSec = -1;
+  prevRenderedCrashState = 255;
+  staticUiDrawn = false;
+}
+
+void startCrashCountdown() {
+  unsigned long nowMs = millis();
+  portENTER_CRITICAL(&crashMux);
+  crashState = CRASH_COUNTDOWN;
+  crashAlert = true;
+  crashCountdownStartMs = nowMs;
+  crashCountdownSec = 15;
+  crashVerifyStartMs = 0;
+  crashVerifyStillStartMs = 0;
+  crashUprightStartMs = 0;
+  portEXIT_CRITICAL(&crashMux);
+  lastCrashBeepMs = 0;
+  prevRenderedCrashSec = -1;
+  prevRenderedCrashState = 255;
+  staticUiDrawn = false;
+}
+
+void saveOdoAndTrips() {
+  prefs.begin("cluster", false);
+  prefs.putDouble("odoKm", odoKm);
+  prefs.putFloat("tripAKm", tripAKm);
+  prefs.putFloat("tripBKm", tripBKm);
+  prefs.putDouble("svcOdo", nextServiceOdoKm);
+  prefs.end();
+  lastSavedOdoKm = odoKm;
+}
+
+int getAvgTripSpeed() {
+  if (rideMovingMs < 2000) return 0;
+  double hours = (double)rideMovingMs / 3600000.0;
+  return constrain((int)round((double)tripAKm / hours), 0, 140);
+}
+
+int getServiceDueKm() {
+  return (int)round(nextServiceOdoKm - odoKm);
+}
+
+int toDisplaySpd(int kmh) {
+  return useMph ? (int)roundf(kmh * 0.621371f) : kmh;
+}
+
+double toDisplayDist(double km) {
+  return useMph ? (km * 0.621371) : km;
+}
+
+const char* speedUnitStr() {
+  return useMph ? "mph" : "km/h";
+}
+
+const char* distUnitStr() {
+  return useMph ? "mi" : "km";
+}
+
+int parseNavDistMeters(const String &d) {
+  String s = d;
+  s.trim();
+  s.toLowerCase();
+  if (s.length() == 0 || s == "--") return -1;
+  float val = s.toFloat();
+  if (!isfinite(val) || val <= 0.0f) return -1;
+  if (s.indexOf("km") >= 0) return (int)roundf(val * 1000.0f);
+  if (s.indexOf("mi") >= 0) return (int)roundf(val * 1609.34f);
+  return (int)roundf(val);
+}
+
+bool isTurnNowActive() {
+  return (navDistMeters > 0 && navDistMeters <= 60 &&
+          (navDir == "LEFT" || navDir == "RIGHT" || navDir == "STRAIGHT"));
+}
+
+void showCommsPopup(const String &title, const String &body) {
+  popupTitle = title;
+  popupBody = body;
+  popupUntilMs = millis() + 6000;
+  popupDrawn = false;
+}
+
+void drawOtaScreen(const String &statusLine, int pct = -1) {
+  if (pct < 0) {
+    tft.fillScreen(TFT_BLACK);
+    tft.drawRoundRect(10, 10, 460, 300, 12, T->primary);
+    tft.setTextDatum(MC_DATUM);
+    tft.setTextColor(T->primary, TFT_BLACK);
+    tft.drawString("CHARLIE F4 - WIFI OTA", 240, 46, 4);
+    tft.setTextColor(TFT_WHITE, TFT_BLACK);
+    tft.drawString(otaNetStr, 240, 96, 2);
+    tft.setTextColor(T->accent, TFT_BLACK);
+    tft.drawString("Open: " + otaUrlStr, 240, 130, 4);
+    tft.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
+    tft.drawString(statusLine, 240, 180, 2);
+    tft.setTextColor(T->dim, TFT_BLACK);
+    tft.drawString("Press Button to Exit & Reboot", 240, 280, 2);
+    otaLastPct = -1;
+    return;
+  }
+
+  if (pct != otaLastPct) {
+    otaLastPct = pct;
+    tft.fillRect(60, 165, 360, 68, TFT_BLACK);
+    tft.setTextDatum(MC_DATUM);
+    tft.setTextColor(TFT_WHITE, TFT_BLACK);
+    tft.drawString(statusLine + " (" + String(pct) + "%)", 240, 180, 2);
+    tft.drawRoundRect(78, 202, 324, 18, 5, T->dim);
+    int w = (320 * constrain(pct, 0, 100)) / 100;
+    if (w > 0) tft.fillRect(80, 204, w, 14, T->primary);
+  }
+}
+
+void enterOtaMode() {
+  saveOdoAndTrips();
+  digitalWrite(BUZZER_PIN, LOW);
+  buzzerOffMs = 0;
+
+  String ssidCopy;
+  String passCopy;
+  portENTER_CRITICAL(&bleMux);
+  ssidCopy = pendingOtaSsid;
+  passCopy = pendingOtaPass;
+  portEXIT_CRITICAL(&bleMux);
+
+  bleConnected = false;
+  BLEDevice::deinit(false);
+  delay(150);
+
+  bool staConnected = false;
+  if (ssidCopy.length() > 0) {
+    otaNetStr = "Connecting WiFi: " + ssidCopy;
+    otaUrlStr = "...";
+    drawOtaScreen("Connecting to WiFi (15s timeout)...");
+    WiFi.mode(WIFI_STA);
+    WiFi.begin(ssidCopy.c_str(), passCopy.c_str());
+    unsigned long startMs = millis();
+    while (WiFi.status() != WL_CONNECTED && millis() - startMs < 15000) {
+      delay(250);
+    }
+    if (WiFi.status() == WL_CONNECTED) {
+      staConnected = true;
+      otaNetStr = "WiFi: " + ssidCopy;
+      otaUrlStr = "http://" + WiFi.localIP().toString();
+    }
+  }
+
+  if (!staConnected) {
+    WiFi.disconnect(true);
+    WiFi.mode(WIFI_AP);
+    WiFi.softAP("CharlieF4-OTA", "charlief4");
+    otaNetStr = "AP: CharlieF4-OTA  Pass: charlief4";
+    otaUrlStr = "http://" + WiFi.softAPIP().toString();
+  }
+
+  otaServer.on("/", HTTP_GET, []() {
+    String html =
+      "<!DOCTYPE html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'>"
+      "<title>Charlie F4 OTA</title><style>body{background:#0e0e0e;color:#fff;font-family:sans-serif;padding:24px;text-align:center}"
+      ".card{background:#1b1b1b;border:1px solid #2a2a2a;border-radius:16px;padding:20px;max-width:400px;margin:auto}"
+      "h2{color:#c8f526;margin-top:0}input[type=file]{margin:16px 0;color:#ccc}"
+      "button{background:#c8f526;color:#0e0e0e;border:none;border-radius:999px;padding:12px 24px;font-weight:800;font-size:15px}"
+      "#p{margin-top:14px;color:#c8f526;font-weight:700}</style></head><body><div class='card'>"
+      "<h2>Charlie F4 Firmware OTA</h2><p>Select compiled .bin file to flash ESP32-S3.</p>"
+      "<form id='f' method='POST' action='/update' enctype='multipart/form-data'>"
+      "<input type='file' name='update' accept='.bin' required><br>"
+      "<button type='submit'>Upload &amp; Flash</button></form><div id='p'></div></div>"
+      "<script>document.getElementById('f').onsubmit=function(e){e.preventDefault();var xhr=new XMLHttpRequest();"
+      "xhr.upload.onprogress=function(ev){if(ev.lengthComputable){document.getElementById('p').innerText='Uploading: '+Math.round(ev.loaded*100/ev.total)+'%';}};"
+      "xhr.onload=function(){document.getElementById('p').innerText=xhr.responseText;};"
+      "xhr.open('POST','/update',true);xhr.send(new FormData(this));};</script></body></html>";
+    otaServer.send(200, "text/html", html);
+  });
+
+  otaServer.on(
+    "/update",
+    HTTP_POST,
+    []() {
+      bool ok = !Update.hasError();
+      otaServer.send(200, "text/plain", ok ? "Update OK! Rebooting cluster..." : "Update FAILED!");
+      drawOtaScreen(ok ? "OTA Complete! Rebooting..." : "OTA Failed!", ok ? 100 : 0);
+      delay(1200);
+      if (ok) ESP.restart();
+    },
+    []() {
+      HTTPUpload &upload = otaServer.upload();
+      if (upload.status == UPLOAD_FILE_START) {
+        otaLastPct = -1;
+        drawOtaScreen("Flashing firmware...", 0);
+        if (!Update.begin(UPDATE_SIZE_UNKNOWN)) {
+          Update.printError(Serial);
+        }
+      } else if (upload.status == UPLOAD_FILE_WRITE) {
+        if (Update.write(upload.buf, upload.currentSize) != upload.currentSize) {
+          Update.printError(Serial);
+        }
+        if (upload.totalSize > 0) {
+          int pct = (int)((upload.totalSize * 100UL) / max((size_t)1, (size_t)Update.size()));
+          if (Update.size() == 0 || Update.size() == UPDATE_SIZE_UNKNOWN) pct = 50;
+          drawOtaScreen("Flashing firmware...", constrain(pct, 1, 99));
+        }
+      } else if (upload.status == UPLOAD_FILE_END) {
+        if (Update.end(true)) {
+          drawOtaScreen("Verified! Finalizing...", 100);
+        } else {
+          Update.printError(Serial);
+        }
+      }
+    }
+  );
+
+  otaServer.begin();
+  otaModeActive = true;
+  drawOtaScreen("Ready for .bin firmware upload");
+  triggerBeep(120);
 }
 
 String getBatteryLevelText(bool connected, int pct) {
@@ -505,23 +840,103 @@ void updateSpeed(float dt) {
     float aMag = sqrtf(a[0]*a[0] + a[1]*a[1] + a[2]*a[2]);
     gForce = aMag;
 
-    if (fabsf(leanAngle) > CRASH_LEAN_DEG || aMag > CRASH_G_THRESHOLD) crashCount++;
-    else crashCount = 0;
-    if (crashCount >= CRASH_CONFIRM_SAMPLES && !crashAlert) {
-      crashAlert = true;
-      staticUiDrawn = false;
-      triggerBeep(400);
+    float wMag = sqrtf(w[0]*w[0] + w[1]*w[1] + w[2]*w[2]);
+    pushStillWindow(a, wMag);
+    bool stillNow = isStationary(gv);
+
+    float clampedPitch = constrain(pitchAngle, -45.0f, 45.0f);
+    slopePct = constrain((int)roundf(tanf(clampedPitch * PI / 180.0f) * 100.0f), -99, 99);
+
+    float lin[3];
+    for (int k = 0; k < 3; k++) lin[k] = (a[k] - gv[k] - accelBias[k]) * G;
+    float aFwd = lin[0]*fwdVec[0] + lin[1]*fwdVec[1] + lin[2]*fwdVec[2];
+
+    unsigned long nowMs = millis();
+    portENTER_CRITICAL(&crashMux);
+    uint8_t curCrashState = crashState;
+    if (curCrashState == CRASH_NONE) {
+      if (fabsf(leanAngle) > CRASH_LEAN_DEG || aMag > CRASH_G_THRESHOLD) crashCount++;
+      else crashCount = 0;
+      if (crashCount >= CRASH_CONFIRM_SAMPLES) {
+        crashState = CRASH_VERIFY;
+        crashVerifyStartMs = nowMs;
+        crashVerifyStillStartMs = 0;
+        crashUprightStartMs = 0;
+      }
+    } else if (curCrashState == CRASH_VERIFY) {
+      bool sideAndStill = (fabsf(leanAngle) > CRASH_HOLD_LEAN_DEG) &&
+                          (stillNow || (wMag < 0.25f && currentSpeed < 5));
+      if (sideAndStill) {
+        crashUprightStartMs = 0;
+        if (crashVerifyStillStartMs == 0) crashVerifyStillStartMs = nowMs;
+        if (nowMs - crashVerifyStillStartMs >= CRASH_VERIFY_MS) {
+          crashState = CRASH_COUNTDOWN;
+          crashAlert = true;
+          crashCountdownStartMs = nowMs;
+          crashCountdownSec = 15;
+          staticUiDrawn = false;
+        }
+      } else {
+        crashVerifyStillStartMs = 0;
+        if (fabsf(leanAngle) <= CRASH_HOLD_LEAN_DEG && aMag < 1.8f) {
+          if (crashUprightStartMs == 0) crashUprightStartMs = nowMs;
+          if (nowMs - crashUprightStartMs >= 1500) {
+            crashState = CRASH_NONE;
+            crashCount = 0;
+            crashVerifyStartMs = 0;
+            crashUprightStartMs = 0;
+          }
+        } else {
+          crashUprightStartMs = 0;
+        }
+        if (crashState == CRASH_VERIFY && (nowMs - crashVerifyStartMs >= 12000)) {
+          crashState = CRASH_NONE;
+          crashCount = 0;
+          crashVerifyStartMs = 0;
+          crashUprightStartMs = 0;
+        }
+      }
+    }
+    portEXIT_CRITICAL(&crashMux);
+
+    if (curCrashState == CRASH_NONE) {
+      if (leanAngle < -2.0f && fabsf(leanAngle) <= 60.0f) {
+        float mag = fabsf(leanAngle);
+        if (mag > maxLeanLeftDeg) maxLeanLeftDeg = mag;
+      } else if (leanAngle > 2.0f && leanAngle <= 60.0f) {
+        if (leanAngle > maxLeanRightDeg) maxLeanRightDeg = leanAngle;
+      }
+
+      if (currentSpeed >= 5) {
+        bool penalized = false;
+        if (aFwd > 3.5f && (nowMs - lastAccelEventMs >= 2500)) {
+          lastAccelEventMs = nowMs;
+          ridingScore = max(0, ridingScore - 3);
+          penalized = true;
+        }
+        if (aFwd < -4.0f && (nowMs - lastBrakeEventMs >= 2500)) {
+          lastBrakeEventMs = nowMs;
+          ridingScore = max(0, ridingScore - 4);
+          penalized = true;
+        }
+        if (fabsf(leanAngle) > 35.0f && (nowMs - lastCornerEventMs >= 2500)) {
+          lastCornerEventMs = nowMs;
+          ridingScore = max(0, ridingScore - 2);
+          penalized = true;
+        }
+        if (penalized) {
+          lastSmoothBonusMs = nowMs;
+        } else if (nowMs - lastSmoothBonusMs >= 60000) {
+          lastSmoothBonusMs = nowMs;
+          if (ridingScore < 100) ridingScore++;
+        }
+      } else {
+        lastSmoothBonusMs = nowMs;
+      }
     }
 
     if (!usePhoneGps) {
-      float lin[3];
-      for (int k = 0; k < 3; k++) lin[k] = (a[k] - gv[k] - accelBias[k]) * G;
-      float aFwd = lin[0]*fwdVec[0] + lin[1]*fwdVec[1] + lin[2]*fwdVec[2];
-
-      float wMag = sqrtf(w[0]*w[0] + w[1]*w[1] + w[2]*w[2]);
-      pushStillWindow(a, wMag);
-      bool still = isStationary(gv);
-      stationaryCount = still ? stationaryCount + 1 : 0;
+      stationaryCount = stillNow ? stationaryCount + 1 : 0;
 
       if (stationaryCount >= STILL_HOLD_SAMPLES) {
         vFwd = 0.0f;
@@ -643,6 +1058,8 @@ void setPhoneGpsSpeedMode(bool enabled) {
 }
 
 void applyNavFields(const String &dirStr, const String &distStr, const String &streetStr, bool hasSpeed, const String &spdStr) {
+  String prevDir = navDir;
+  String prevStreet = navStreet;
   navDir = dirStr;
   navDir.trim();
   navDir.toUpperCase();
@@ -650,14 +1067,27 @@ void applyNavFields(const String &dirStr, const String &distStr, const String &s
   navDist.trim();
   navStreet = streetStr;
   navStreet.trim();
+  navDistMeters = parseNavDistMeters(navDist);
   if (navDir == "READY") {
     routeCount = 0;
-  } else if (hasSpeed) {
-    float speedKmh;
-    if (parseSpeedKmh(spdStr, speedKmh)) {
-      acceptPhoneGpsSpeed(speedKmh);
-    } else {
-      Serial.printf("Invalid navigation speed: %s\n", spdStr.c_str());
+    navStepMaxMeters = 300;
+    turnNowAlerted = false;
+  } else {
+    if (navDir != prevDir || navStreet != prevStreet || navDistMeters > navStepMaxMeters) {
+      navStepMaxMeters = max(navDistMeters, 200);
+      turnNowAlerted = false;
+    }
+    if (isTurnNowActive() && !turnNowAlerted) {
+      turnNowAlerted = true;
+      triggerBeep(120);
+    }
+    if (hasSpeed) {
+      float speedKmh;
+      if (parseSpeedKmh(spdStr, speedKmh)) {
+        acceptPhoneGpsSpeed(speedKmh);
+      } else {
+        Serial.printf("Invalid navigation speed: %s\n", spdStr.c_str());
+      }
     }
   }
 }
@@ -708,6 +1138,112 @@ void parseNavigationPayload(const String &payload) {
   }
   if (payload.startsWith("MODE|")) {
     pendingMode = payload.substring(5).toInt();
+    return;
+  }
+  if (payload.startsWith("LIMIT|")) {
+    int lim = payload.substring(6).toInt();
+    pendingSpeedLimit = (lim <= 0) ? 0 : constrain(lim, 20, 140);
+    return;
+  }
+  if (payload.startsWith("CRASH|")) {
+    String cmd = payload.substring(6);
+    cmd.trim();
+    cmd.toUpperCase();
+    if (cmd == "ACK" || cmd == "OK" || cmd == "CANCEL") {
+      pendingCrashAck = true;
+    } else if (cmd == "TEST") {
+      pendingCrashTest = true;
+    }
+    return;
+  }
+  if (payload.startsWith("TIME|")) {
+    String tStr = payload.substring(5);
+    tStr.trim();
+    int colon = tStr.indexOf(':');
+    int hh = (colon > 0) ? tStr.substring(0, colon).toInt() : tStr.toInt();
+    if (hh >= 0 && hh <= 23) {
+      pendingClockHour = hh;
+    }
+    return;
+  }
+  if (payload.startsWith("AUTONIGHT|")) {
+    pendingAutoNight = payload.substring(10).toInt() ? 1 : 0;
+    return;
+  }
+  if (payload.startsWith("UNIT|")) {
+    String u = payload.substring(5);
+    u.trim();
+    u.toUpperCase();
+    pendingUnitMph = (u == "MPH") ? 1 : 0;
+    return;
+  }
+  if (payload.startsWith("CALL|")) {
+    String caller = payload.substring(5);
+    caller.trim();
+    if (caller.length() == 0) caller = "Incoming Call";
+    showCommsPopup("INCOMING CALL", caller);
+    triggerBeep(150);
+    return;
+  }
+  if (payload.startsWith("MSG|")) {
+    String body = payload.substring(4);
+    int sep = body.indexOf('|');
+    String sender = (sep > 0) ? body.substring(0, sep) : "New Message";
+    String text = (sep > 0) ? body.substring(sep + 1) : body;
+    sender.trim();
+    text.trim();
+    showCommsPopup("MSG: " + sender, text);
+    triggerBeep(90);
+    return;
+  }
+  if (payload.startsWith("OTA|")) {
+    String rest = payload.substring(4);
+    rest.trim();
+    if (rest.startsWith("STA|")) {
+      String creds = rest.substring(4);
+      int sep = creds.indexOf('|');
+      portENTER_CRITICAL(&bleMux);
+      if (sep > 0) {
+        pendingOtaSsid = creds.substring(0, sep);
+        pendingOtaPass = creds.substring(sep + 1);
+      } else {
+        pendingOtaSsid = creds;
+        pendingOtaPass = "";
+      }
+      pendingOtaSsid.trim();
+      pendingOtaPass.trim();
+      portEXIT_CRITICAL(&bleMux);
+    } else {
+      portENTER_CRITICAL(&bleMux);
+      pendingOtaSsid = "";
+      pendingOtaPass = "";
+      portEXIT_CRITICAL(&bleMux);
+    }
+    pendingOtaStart = true;
+    return;
+  }
+  if (payload.startsWith("TRIP|")) {
+    String cmd = payload.substring(5);
+    cmd.trim();
+    cmd.toUpperCase();
+    if (cmd == "RESET|A") {
+      pendingTripResetA = true;
+    } else if (cmd == "RESET|B") {
+      pendingTripResetB = true;
+    }
+    return;
+  }
+  if (payload.startsWith("LEAN|RESET")) {
+    pendingLeanReset = true;
+    return;
+  }
+  if (payload.startsWith("SVC|RESET")) {
+    pendingSvcReset = true;
+    return;
+  }
+  if (payload.startsWith("TANK|")) {
+    int km = payload.substring(5).toInt();
+    pendingTankRangeKm = constrain(km, 50, 600);
     return;
   }
 
@@ -861,6 +1397,20 @@ void updateSensors() {
   prevConnected = batteryConnected;
   firstRun = false;
 
+  if (batteryConnected && batteryVolts >= 3.0f) {
+    if (!battHealthInit) {
+      minStartupVolts = batteryVolts;
+      battHealthInit = true;
+    } else if (batteryVolts < minStartupVolts) {
+      minStartupVolts = batteryVolts;
+    }
+    battWeak = !charging && (minStartupVolts < 9.6f || batteryVolts < 10.2f);
+  } else {
+    battHealthInit = false;
+    minStartupVolts = 99.0f;
+    battWeak = false;
+  }
+
   float diffPct = targetPct - smoothBatteryPct;
   if (fabs(diffPct) >= 0.25f) {
     float step = constrain(diffPct * 0.35f, -1.0f, 1.0f);
@@ -874,6 +1424,37 @@ void updateSensors() {
 
   int fuelMv = readAveragedMilliVolts(POT_PIN);
   fuelPct = constrain(map(fuelMv, 50, 3250, 0, 100), 0, 100);
+
+  if (!fuelSmoothInit) {
+    smoothFuelPct = (float)fuelPct;
+    fuelSmoothInit = true;
+  } else {
+    smoothFuelPct += 0.03f * ((float)fuelPct - smoothFuelPct);
+  }
+  dteKm = (smoothFuelPct <= 3.0f) ? 0 : (int)roundf((smoothFuelPct / 100.0f) * estFullRangeKm);
+
+  if (millis() > SPLASH_MS + 4000) {
+    if (fuelPct < 15) {
+      if (!lowFuelAlerted) {
+        lowFuelAlerted = true;
+        showAlertBanner("LOW FUEL! (" + String(fuelPct) + "%)");
+        triggerBeep(180);
+      }
+    } else if (fuelPct >= 20) {
+      lowFuelAlerted = false;
+    }
+
+    bool isLowBatt = batteryConnected && !charging && (batteryPct < 20);
+    if (isLowBatt) {
+      if (!lowBattAlerted) {
+        lowBattAlerted = true;
+        showAlertBanner("LOW BATT! (" + String(batteryVolts, 1) + "V)");
+        triggerBeep(180);
+      }
+    } else if (!batteryConnected || charging || batteryPct >= 25) {
+      lowBattAlerted = false;
+    }
+  }
 }
 
 void drawDirectionArrow(int cx, int cy, int size, const String &dir, uint16_t bgCol = TFT_BLACK) {
@@ -948,26 +1529,28 @@ void eraseNeedleLine(int spd) {
   tft.drawLine(x1, y1, x2, y2, TFT_BLACK);
 }
 
-void drawNeedle(int spd) {
+void drawNeedle(int spd, bool overspeed = false) {
   float angleDeg = 142.0f + (constrain(spd, 0, 140) / 140.0f) * 256.0f;
   float rad = angleDeg * PI / 180.0f;
   int x1 = BIKE_DIAL_CX + cos(rad) * 32;
   int y1 = BIKE_DIAL_CY + sin(rad) * 32;
   int x2 = BIKE_DIAL_CX + cos(rad) * (BIKE_DIAL_R - 8);
   int y2 = BIKE_DIAL_CY + sin(rad) * (BIKE_DIAL_R - 8);
-  tft.drawLine(x1 - 1, y1, x2 - 1, y2, T->needleDim);
-  tft.drawLine(x1 + 1, y1, x2 + 1, y2, T->needleDim);
-  tft.drawLine(x1, y1, x2, y2, T->needle);
+  uint16_t mainCol = overspeed ? TFT_RED : T->needle;
+  uint16_t dimCol = overspeed ? 0x7800 : T->needleDim;
+  tft.drawLine(x1 - 1, y1, x2 - 1, y2, dimCol);
+  tft.drawLine(x1 + 1, y1, x2 + 1, y2, dimCol);
+  tft.drawLine(x1, y1, x2, y2, mainCol);
 }
 
-void drawCenterSpeed(int spd) {
+void drawCenterSpeed(int spd, bool overspeed = false) {
   tft.fillCircle(BIKE_DIAL_CX, BIKE_DIAL_CY, 30, T->panel);
-  tft.drawCircle(BIKE_DIAL_CX, BIKE_DIAL_CY, 30, T->dim);
+  tft.drawCircle(BIKE_DIAL_CX, BIKE_DIAL_CY, 30, overspeed ? TFT_RED : T->dim);
   tft.setTextDatum(MC_DATUM);
-  tft.setTextColor(T->primary, T->panel);
-  tft.drawString(String(spd), BIKE_DIAL_CX, BIKE_DIAL_CY - 6, 4);
-  tft.setTextColor(TFT_LIGHTGREY, T->panel);
-  tft.drawString("km/h", BIKE_DIAL_CX, BIKE_DIAL_CY + 14, 1);
+  tft.setTextColor(overspeed ? TFT_RED : T->primary, T->panel);
+  tft.drawString(String(toDisplaySpd(spd)), BIKE_DIAL_CX, BIKE_DIAL_CY - 6, 4);
+  tft.setTextColor(overspeed ? TFT_RED : TFT_LIGHTGREY, T->panel);
+  tft.drawString(overspeed ? "LIMIT" : speedUnitStr(), BIKE_DIAL_CX, BIKE_DIAL_CY + 14, 1);
 }
 
 void drawSpeedSourceIndicator(bool force = false) {
@@ -1039,14 +1622,36 @@ void drawDialFrame() {
 }
 
 void drawBottomNavCard() {
-  tft.fillRoundRect(140, 246, 200, 68, 10, T->panel);
-  tft.drawRoundRect(140, 246, 200, 68, 10, T->dim);
-  drawDirectionArrow(170, 280, 15, navDir, T->panel);
+  if (millis() < alertBannerUntilMs && activeAlertBanner.length() > 0) {
+    tft.fillRoundRect(140, 246, 200, 68, 10, 0x4000);
+    tft.drawRoundRect(140, 246, 200, 68, 10, TFT_RED);
+    tft.setTextDatum(MC_DATUM);
+    tft.setTextColor(TFT_YELLOW, 0x4000);
+    tft.drawString("WARNING", 240, 266, 2);
+    tft.setTextColor(TFT_WHITE, 0x4000);
+    tft.drawString(activeAlertBanner, 240, 292, 2);
+    return;
+  }
+  bool turnFlash = isTurnNowActive() && ((millis() / 350) % 2 == 0);
+  uint16_t cardBg = turnFlash ? 0x3180 : T->panel;
+  uint16_t borderCol = turnFlash ? TFT_YELLOW : (isTurnNowActive() ? TFT_ORANGE : T->dim);
+  tft.fillRoundRect(140, 246, 200, 68, 10, cardBg);
+  tft.drawRoundRect(140, 246, 200, 68, 10, borderCol);
+  drawDirectionArrow(170, 276, 15, navDir, cardBg);
   tft.setTextDatum(ML_DATUM);
-  tft.setTextColor(T->primary, T->panel);
-  tft.drawString(navDist, 196, 265, 2);
-  tft.setTextColor(TFT_WHITE, T->panel);
-  tft.drawString(navStreet.substring(0, 14), 196, 293, 2);
+  tft.setTextColor(turnFlash ? TFT_YELLOW : T->primary, cardBg);
+  tft.drawString(turnFlash ? ("NOW " + navDist) : navDist, 196, 262, 2);
+  tft.setTextColor(TFT_WHITE, cardBg);
+  tft.drawString(navStreet.substring(0, 14), 196, 286, 2);
+
+  // Distance countdown bar at bottom of nav card
+  if (navDir != "READY" && navDistMeters > 0) {
+    int barX = 152, barY = 304, barW = 176, barH = 4;
+    tft.fillRect(barX, barY, barW, barH, T->track);
+    float frac = 1.0f - constrain((float)navDistMeters / (float)max(navStepMaxMeters, 1), 0.0f, 1.0f);
+    int fillW = max(6, (int)roundf(frac * barW));
+    tft.fillRect(barX, barY, fillW, barH, isTurnNowActive() ? TFT_YELLOW : T->primary);
+  }
 }
 
 void drawBikeModeStatic() {
@@ -1060,6 +1665,7 @@ void drawBikeModeStatic() {
   tft.setTextColor(T->secondary, TFT_BLACK);
   tft.drawString("FUEL", 410, 246, 2);
   prevSpeed = -1;
+  prevOverspeed = false;
   prevBatteryPct = -1;
   prevBatteryVolts = -1.0f;
   prevFuelPct = -1;
@@ -1114,12 +1720,14 @@ void updateBikeMode() {
   animFuelPct += (fuelPct - animFuelPct) * 0.25f;
 
   int shownSpeed = (int)round(displaySpeed);
-  if (shownSpeed != prevSpeed) {
+  bool overspeed = (speedLimitKmh > 0 && shownSpeed > speedLimitKmh);
+  if (shownSpeed != prevSpeed || overspeed != prevOverspeed) {
     eraseNeedleLine(prevSpeed);
     drawDialFrame();
-    drawNeedle(shownSpeed);
-    drawCenterSpeed(shownSpeed);
+    drawNeedle(shownSpeed, overspeed);
+    drawCenterSpeed(shownSpeed, overspeed);
     prevSpeed = shownSpeed;
+    prevOverspeed = overspeed;
   }
 
   int leanInt = (int)round(leanAngle);
@@ -1184,12 +1792,33 @@ void updateBikeMode() {
     tft.setTextDatum(MC_DATUM);
     tft.fillRect(368, 108, 86, 86, TFT_BLACK);
     tft.setTextColor(TFT_WHITE, TFT_BLACK);
-    tft.drawString(String(fuelPct) + "%", 410, 128, 4);
+    tft.drawString(String(fuelPct) + "%", 410, 126, 4);
     tft.setTextColor(fCol, TFT_BLACK);
-    tft.drawString(getFuelLevelText(fuelPct), 410, 160, 2);
+    tft.drawString(getFuelLevelText(fuelPct), 410, 154, 2);
+    tft.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
+    int dispDte = (int)round(toDisplayDist(dteKm));
+    tft.drawString("~" + String(dispDte) + distUnitStr(), 410, 178, 2);
     prevFuelPct = fuelPct;
   }
   prevBlinkState = blinkState;
+
+  static unsigned long lastCornerOdoMs = 0;
+  if (nowMs - lastCornerOdoMs >= 1000) {
+    lastCornerOdoMs = nowMs;
+    tft.setTextDatum(MC_DATUM);
+    tft.fillRect(10, 264, 120, 34, TFT_BLACK);
+    tft.setTextColor(T->dim, TFT_BLACK);
+    tft.drawString("ODO " + String(toDisplayDist(odoKm), 1) + distUnitStr(), 70, 276, 2);
+    tft.fillRect(350, 264, 120, 34, TFT_BLACK);
+    tft.drawString("TRIP " + String(toDisplayDist(tripAKm), 1) + distUnitStr(), 410, 276, 2);
+  }
+
+  static bool prevTurnFlash = false;
+  bool turnFlashNow = isTurnNowActive() && ((nowMs / 350) % 2 == 0);
+  if (isTurnNowActive() && turnFlashNow != prevTurnFlash) {
+    navDirty = true;
+  }
+  prevTurnFlash = turnFlashNow;
 
   if (navDirty) {
     drawStatusIndicators();
@@ -1249,6 +1878,13 @@ void updateMapMode() {
     prevBatteryPct = -1;
   }
 
+  static bool prevMapTurnFlash = false;
+  bool mapTurnFlash = isTurnNowActive() && ((millis() / 350) % 2 == 0);
+  if (isTurnNowActive() && mapTurnFlash != prevMapTurnFlash) {
+    navDirty = true;
+  }
+  prevMapTurnFlash = mapTurnFlash;
+
   if (navDirty) {
     drawStatusIndicators();
     tft.fillRect(16, 40, 448, 212, TFT_BLACK);
@@ -1262,12 +1898,20 @@ void updateMapMode() {
       drawMapRouteCanvas();
       drawDirectionArrow(282, 92, 28, navDir);
       tft.setTextDatum(ML_DATUM);
-      tft.setTextColor(T->primary, TFT_BLACK);
-      tft.drawString(navDir, 324, 74, 2);
-      tft.setTextColor(T->accent, TFT_BLACK);
+      tft.setTextColor(mapTurnFlash ? TFT_YELLOW : T->primary, TFT_BLACK);
+      tft.drawString(mapTurnFlash ? "TURN NOW!" : navDir, 324, 74, 2);
+      tft.setTextColor(mapTurnFlash ? TFT_YELLOW : T->accent, TFT_BLACK);
       tft.drawString(navDist, 324, 104, 4);
       tft.setTextColor(TFT_WHITE, TFT_BLACK);
-      tft.drawString(navStreet.substring(0, 14), 258, 165, 2);
+      tft.drawString(navStreet.substring(0, 14), 258, 162, 2);
+      if (navDir != "READY" && navDistMeters > 0) {
+        int barX = 258, barY = 194, barW = 192, barH = 8;
+        tft.drawRoundRect(barX - 1, barY - 1, barW + 2, barH + 2, 3, T->dim);
+        tft.fillRect(barX, barY, barW, barH, T->track);
+        float frac = 1.0f - constrain((float)navDistMeters / (float)max(navStepMaxMeters, 1), 0.0f, 1.0f);
+        int fillW = max(6, (int)roundf(frac * barW));
+        tft.fillRect(barX, barY, fillW, barH, isTurnNowActive() ? TFT_YELLOW : T->primary);
+      }
     }
     navDirty = false;
   }
@@ -1276,8 +1920,8 @@ void updateMapMode() {
     tft.fillRect(10, 274, 460, 40, TFT_BLACK);
     tft.setTextDatum(ML_DATUM);
     tft.setTextColor(TFT_WHITE, TFT_BLACK);
-    tft.drawString("SPD: " + String(spd) + " km/h", 20, 294, 2);
-    tft.drawString("FUEL: " + String(fuelPct) + "% (" + getFuelLevelText(fuelPct) + ")", 165, 294, 2);
+    tft.drawString("SPD: " + String(toDisplaySpd(spd)) + " " + speedUnitStr(), 20, 294, 2);
+    tft.drawString("FUEL: " + String(fuelPct) + "% (~" + String((int)round(toDisplayDist(dteKm))) + distUnitStr() + ")", 158, 294, 2);
     tft.drawString("BATT: " + String(batteryPct) + "% (" + String(batteryVolts, 1) + "V)" + (charging ? " CHG" : ""), 325, 294, 2);
     prevSpeed = spd;
     prevFuelPct = fuelPct;
@@ -1285,14 +1929,116 @@ void updateMapMode() {
   }
 }
 
+void drawInsightsModeStatic() {
+  tft.fillScreen(TFT_BLACK);
+  drawStatusIndicators();
+  tft.drawRoundRect(12, 34, 222, 132, 10, T->dim);
+  tft.drawRoundRect(246, 34, 222, 132, 10, T->dim);
+  tft.drawRoundRect(12, 176, 222, 132, 10, T->dim);
+  tft.drawRoundRect(246, 176, 222, 132, 10, T->dim);
+
+  tft.setTextDatum(ML_DATUM);
+  tft.setTextColor(T->primary, TFT_BLACK);
+  tft.drawString("TRIP & ODOMETER", 24, 50, 2);
+  tft.drawString("SPEED & TIME", 258, 50, 2);
+  tft.drawString("DYNAMICS & RANGE", 24, 192, 2);
+  tft.drawString("SCORE & BATTERY", 258, 192, 2);
+
+  lastInsightsUiMs = 0;
+  staticUiDrawn = true;
+}
+
+void updateInsightsMode() {
+  if (!staticUiDrawn) drawInsightsModeStatic();
+
+  unsigned long nowMs = millis();
+  if (nowMs - lastInsightsUiMs < 500) return;
+  lastInsightsUiMs = nowMs;
+
+  drawStatusIndicators();
+
+  // Clear interior of the 4 cards
+  tft.fillRect(20, 62, 206, 98, TFT_BLACK);
+  tft.fillRect(254, 62, 206, 98, TFT_BLACK);
+  tft.fillRect(20, 204, 206, 98, TFT_BLACK);
+  tft.fillRect(254, 204, 206, 98, TFT_BLACK);
+
+  tft.setTextDatum(ML_DATUM);
+  tft.setTextColor(TFT_WHITE, TFT_BLACK);
+  const char* dUnit = distUnitStr();
+  const char* sUnit = speedUnitStr();
+  tft.drawString("ODO: " + String(toDisplayDist(odoKm), 1) + " " + dUnit, 24, 76, 2);
+  tft.drawString("TRIP A: " + String(toDisplayDist(tripAKm), 1) + " " + dUnit, 24, 100, 2);
+  tft.drawString("TRIP B: " + String(toDisplayDist(tripBKm), 1) + " " + dUnit, 24, 124, 2);
+  int svcDist = (int)round(toDisplayDist((double)getServiceDueKm()));
+  tft.setTextColor(svcDist <= 0 ? TFT_RED : T->accent, TFT_BLACK);
+  tft.drawString(svcDist <= 0 ? ("SVC OVERDUE " + String(abs(svcDist)) + dUnit) : ("SVC IN " + String(svcDist) + " " + dUnit), 24, 148, 2);
+
+  tft.setTextColor(TFT_WHITE, TFT_BLACK);
+  unsigned long sec = rideMovingMs / 1000UL;
+  char timeBuf[16];
+  snprintf(timeBuf, sizeof(timeBuf), "%02lu:%02lu", sec / 60UL, sec % 60UL);
+  tft.drawString("MAX SPD: " + String(toDisplaySpd(maxTripSpeed)) + " " + sUnit, 258, 76, 2);
+  tft.drawString("AVG SPD: " + String(toDisplaySpd(getAvgTripSpeed())) + " " + sUnit, 258, 100, 2);
+  tft.drawString("RIDE TIME: " + String(timeBuf), 258, 124, 2);
+  tft.setTextColor(T->dim, TFT_BLACK);
+  tft.drawString("BTN: Next Screen", 258, 148, 2);
+
+  tft.setTextColor(TFT_WHITE, TFT_BLACK);
+  tft.drawString("RANGE: ~" + String((int)round(toDisplayDist(dteKm))) + " " + dUnit, 24, 218, 2);
+  tft.drawString("SLOPE: " + String(slopePct >= 0 ? "+" : "") + String(slopePct) + "%", 24, 242, 2);
+  tft.setTextColor(T->accent, TFT_BLACK);
+  tft.drawString("MAX L: " + String((int)roundf(maxLeanLeftDeg)) + "  R: " + String((int)roundf(maxLeanRightDeg)) + " deg", 24, 266, 2);
+
+  tft.setTextColor(ridingScore >= 80 ? TFT_GREEN : (ridingScore >= 55 ? TFT_YELLOW : TFT_RED), TFT_BLACK);
+  tft.drawString("ECO SCORE: " + String(ridingScore) + "/100", 258, 218, 2);
+  tft.setTextColor(battWeak ? TFT_RED : TFT_GREEN, TFT_BLACK);
+  String bHealth = !batteryConnected ? "NO BATT" : (charging ? "CHARGING" : (battWeak ? "WEAK BATT" : "HEALTHY"));
+  tft.drawString("BATT: " + bHealth, 258, 242, 2);
+  tft.setTextColor(TFT_WHITE, TFT_BLACK);
+  String minVStr = (minStartupVolts < 50.0f) ? (String(minStartupVolts, 1) + "V") : "--";
+  tft.drawString("MIN VOLT: " + minVStr, 258, 266, 2);
+}
+
 void renderCrashAlert() {
-  if (!staticUiDrawn) {
-    tft.fillScreen(TFT_RED);
-    tft.setTextDatum(MC_DATUM);
-    tft.setTextColor(TFT_WHITE, TFT_RED);
-    tft.drawString("TILT / IMPACT ALERT!", 240, 130, 4);
-    tft.drawString("Press Switch to Dismiss", 240, 190, 2);
-    staticUiDrawn = true;
+  uint8_t st = crashState;
+  int sec = crashCountdownSec;
+
+  if (st == CRASH_COUNTDOWN) {
+    if (!staticUiDrawn || prevRenderedCrashState != st) {
+      tft.fillScreen(0x4000);
+      tft.drawRoundRect(14, 14, 452, 292, 14, TFT_YELLOW);
+      tft.setTextDatum(MC_DATUM);
+      tft.setTextColor(TFT_YELLOW, 0x4000);
+      tft.drawString("CRASH DETECTED!", 240, 56, 4);
+      tft.setTextColor(TFT_WHITE, 0x4000);
+      tft.drawString("Emergency alert in:", 240, 96, 2);
+      tft.drawRoundRect(90, 232, 300, 48, 12, TFT_WHITE);
+      tft.drawString("PRESS BUTTON: I'M OK", 240, 256, 4);
+      prevRenderedCrashState = st;
+      prevRenderedCrashSec = -1;
+      staticUiDrawn = true;
+    }
+    if (sec != prevRenderedCrashSec) {
+      tft.fillRect(150, 118, 180, 94, 0x4000);
+      tft.setTextDatum(MC_DATUM);
+      tft.setTextColor(TFT_WHITE, 0x4000);
+      tft.setTextSize(2);
+      tft.drawString(String(sec), 240, 165, 4);
+      tft.setTextSize(1);
+      prevRenderedCrashSec = sec;
+    }
+  } else {
+    if (!staticUiDrawn || prevRenderedCrashState != st) {
+      tft.fillScreen(TFT_RED);
+      tft.setTextDatum(MC_DATUM);
+      tft.setTextColor(TFT_WHITE, TFT_RED);
+      tft.drawString("EMERGENCY ALERT!", 240, 108, 4);
+      tft.drawString("Phone notifying emergency contact", 240, 152, 2);
+      tft.drawString("Press Button to Cancel", 240, 206, 2);
+      prevRenderedCrashState = st;
+      staticUiDrawn = true;
+    }
   }
 }
 
@@ -1317,13 +2063,11 @@ void handleButton() {
   } else if (!down && wasDown) {
     wasDown = false;
     if (!longDone && now - downMs >= 30) {
-      if (crashAlert) {
-        crashAlert = false;
-        crashCount = 0;
-        staticUiDrawn = false;
+      if (crashAlert || crashState != CRASH_NONE) {
+        resetCrashState();
         triggerBeep(60);
       } else {
-        uiMode = (uiMode + 1) % 2;
+        uiMode = (uiMode + 1) % 3;
         staticUiDrawn = false;
         triggerBeep(50);
       }
@@ -1336,6 +2080,8 @@ void sendBleTelemetry() {
   bool gpsFresh;
   bool gpsSelected = getPhoneGpsStatus(gpsFresh);
   String speedSource = gpsSelected ? "GPS" : "IMU";
+  bool isOverspeed = (speedLimitKmh > 0 && currentSpeed > speedLimitKmh);
+  String minVJson = (minStartupVolts < 50.0f) ? String(minStartupVolts, 1) : "null";
   String json = "{\"fuel\":" + String(fuelPct) +
                 ",\"batt\":" + String(batteryVolts, 1) +
                 ",\"battPct\":" + String(batteryPct) +
@@ -1345,10 +2091,30 @@ void sendBleTelemetry() {
                 ",\"speed\":" + String(currentSpeed) +
                 ",\"speedSource\":\"" + speedSource + "\"" +
                 ",\"gpsFresh\":" + String(gpsFresh ? 1 : 0) +
+                ",\"spdLimit\":" + String(speedLimitKmh) +
+                ",\"overspeed\":" + String(isOverspeed ? 1 : 0) +
                 ",\"theme\":" + String(themeIdx) +
                 ",\"muted\":" + String(buzzerMuted ? 1 : 0) +
                 ",\"mode\":" + String(uiMode) +
-                ",\"crash\":" + String(crashAlert ? 1 : 0) + "}";
+                ",\"crash\":" + String(crashAlert ? 1 : 0) +
+                ",\"crashState\":" + String((int)crashState) +
+                ",\"crashSec\":" + String(crashCountdownSec) +
+                ",\"odo\":" + String(odoKm, 1) +
+                ",\"tripA\":" + String(tripAKm, 1) +
+                ",\"tripB\":" + String(tripBKm, 1) +
+                ",\"maxSpd\":" + String(maxTripSpeed) +
+                ",\"avgSpd\":" + String(getAvgTripSpeed()) +
+                ",\"rideSec\":" + String((unsigned long)(rideMovingMs / 1000UL)) +
+                ",\"dte\":" + String(dteKm) +
+                ",\"maxL\":" + String((int)roundf(maxLeanLeftDeg)) +
+                ",\"maxR\":" + String((int)roundf(maxLeanRightDeg)) +
+                ",\"slope\":" + String(slopePct) +
+                ",\"score\":" + String(ridingScore) +
+                ",\"svcKm\":" + String(getServiceDueKm()) +
+                ",\"minBatt\":" + minVJson +
+                ",\"battWeak\":" + String(battWeak ? 1 : 0) +
+                ",\"unit\":\"" + String(useMph ? "MPH" : "KMH") + "\"" +
+                ",\"autoNight\":" + String(autoNightTheme ? 1 : 0) + "}";
   pTelemChar->setValue(json.c_str());
   pTelemChar->notify();
 }
@@ -1396,7 +2162,18 @@ void setup() {
   prefs.begin("cluster", true);
   uint8_t savedTheme = prefs.getUChar("theme", 0);
   phoneGpsSpeedMode = prefs.getBool("gpsSpeed", false);
+  speedLimitKmh = prefs.getInt("spdLimit", 80);
+  odoKm = prefs.getDouble("odoKm", 0.0);
+  lastSavedOdoKm = odoKm;
+  tripAKm = prefs.getFloat("tripAKm", 0.0f);
+  tripBKm = prefs.getFloat("tripBKm", 0.0f);
+  nextServiceOdoKm = prefs.getDouble("svcOdo", odoKm + 1000.0);
+  estFullRangeKm = prefs.getFloat("fullRange", 250.0f);
+  useMph = prefs.getBool("useMph", false);
+  autoNightTheme = prefs.getBool("autoNight", true);
+  dayThemeIdx = prefs.getUChar("dayTheme", savedTheme < 3 ? savedTheme : 0);
   prefs.end();
+  lastTripTickMs = millis();
   applyTheme(savedTheme, false);
 
   triggerBeep(100);
@@ -1432,6 +2209,17 @@ void setup() {
 void loop() {
   unsigned long now = millis();
 
+  if (otaModeActive) {
+    otaServer.handleClient();
+    if (digitalRead(BUTTON_PIN) == LOW) {
+      delay(60);
+      if (digitalRead(BUTTON_PIN) == LOW) {
+        ESP.restart();
+      }
+    }
+    return;
+  }
+
   if (buzzerOffMs > 0 && now >= buzzerOffMs) {
     digitalWrite(BUZZER_PIN, LOW);
     buzzerOffMs = 0;
@@ -1450,11 +2238,58 @@ void loop() {
     }
   }
 
+  if (pendingOtaStart) {
+    pendingOtaStart = false;
+    enterOtaMode();
+    return;
+  }
+
   if (pendingTheme >= 0) {
     int t = pendingTheme;
     pendingTheme = -1;
-    applyTheme((uint8_t)t);
+    uint8_t nextT = (uint8_t)(t % THEME_COUNT);
+    if (nextT != 3) {
+      dayThemeIdx = nextT;
+      prefs.begin("cluster", false);
+      prefs.putUChar("dayTheme", dayThemeIdx);
+      prefs.end();
+    }
+    applyTheme(nextT);
     triggerBeep(60);
+  }
+
+  if (pendingAutoNight >= 0) {
+    autoNightTheme = (pendingAutoNight == 1);
+    pendingAutoNight = -1;
+    prefs.begin("cluster", false);
+    prefs.putBool("autoNight", autoNightTheme);
+    prefs.end();
+    triggerBeep(50);
+  }
+
+  if (pendingClockHour >= 0) {
+    int hh = pendingClockHour;
+    pendingClockHour = -1;
+    if (autoNightTheme) {
+      bool isNight = (hh >= 19 || hh < 6);
+      uint8_t targetTheme = isNight ? 3 : dayThemeIdx;
+      if (themeIdx != targetTheme) {
+        applyTheme(targetTheme, false);
+      }
+    }
+  }
+
+  if (pendingUnitMph >= 0) {
+    bool nextMph = (pendingUnitMph == 1);
+    pendingUnitMph = -1;
+    if (useMph != nextMph) {
+      useMph = nextMph;
+      prefs.begin("cluster", false);
+      prefs.putBool("useMph", useMph);
+      prefs.end();
+      staticUiDrawn = false;
+    }
+    triggerBeep(50);
   }
 
   if (pendingBuzzer >= 0) {
@@ -1472,9 +2307,128 @@ void loop() {
   if (pendingMode >= 0) {
     int m = pendingMode;
     pendingMode = -1;
-    uiMode = (uint8_t)(m % 2);
+    uiMode = (uint8_t)(m % 3);
     staticUiDrawn = false;
     triggerBeep(50);
+  }
+
+  if (pendingTripResetA) {
+    pendingTripResetA = false;
+    tripAKm = 0.0f;
+    rideMovingMs = 0;
+    maxTripSpeed = 0;
+    ridingScore = 100;
+    saveOdoAndTrips();
+    triggerBeep(60);
+  }
+
+  if (pendingTripResetB) {
+    pendingTripResetB = false;
+    tripBKm = 0.0f;
+    saveOdoAndTrips();
+    triggerBeep(60);
+  }
+
+  if (pendingLeanReset) {
+    pendingLeanReset = false;
+    maxLeanLeftDeg = 0.0f;
+    maxLeanRightDeg = 0.0f;
+    triggerBeep(60);
+  }
+
+  if (pendingSvcReset) {
+    pendingSvcReset = false;
+    nextServiceOdoKm = odoKm + 1000.0;
+    saveOdoAndTrips();
+    triggerBeep(60);
+  }
+
+  if (pendingTankRangeKm > 0) {
+    estFullRangeKm = (float)pendingTankRangeKm;
+    pendingTankRangeKm = -1;
+    prefs.begin("cluster", false);
+    prefs.putFloat("fullRange", estFullRangeKm);
+    prefs.end();
+    triggerBeep(60);
+  }
+
+  if (lastTripTickMs == 0) lastTripTickMs = now;
+  if (now - lastTripTickMs >= 100) {
+    unsigned long dtMs = now - lastTripTickMs;
+    lastTripTickMs = now;
+    int spd = currentSpeed;
+    if (spd >= 2) {
+      double deltaKm = ((double)spd / 3600000.0) * (double)dtMs;
+      odoKm += deltaKm;
+      tripAKm += (float)deltaKm;
+      tripBKm += (float)deltaKm;
+      rideMovingMs += dtMs;
+      if (spd > maxTripSpeed) maxTripSpeed = spd;
+      stopIdleStartMs = 0;
+      if (odoKm - lastSavedOdoKm >= 1.0) {
+        saveOdoAndTrips();
+      }
+    } else {
+      if (stopIdleStartMs == 0) stopIdleStartMs = now;
+      if ((now - stopIdleStartMs >= 5000) && (odoKm - lastSavedOdoKm >= 0.05)) {
+        saveOdoAndTrips();
+      }
+    }
+  }
+
+  if (pendingSpeedLimit >= 0) {
+    speedLimitKmh = pendingSpeedLimit;
+    pendingSpeedLimit = -1;
+    prefs.begin("cluster", false);
+    prefs.putInt("spdLimit", speedLimitKmh);
+    prefs.end();
+    prevOverspeed = false;
+    triggerBeep(60);
+  }
+
+  if (pendingCrashAck) {
+    pendingCrashAck = false;
+    resetCrashState();
+    triggerBeep(60);
+  }
+
+  if (pendingCrashTest) {
+    pendingCrashTest = false;
+    startCrashCountdown();
+    triggerBeep(200);
+  }
+
+  if (crashState == CRASH_COUNTDOWN) {
+    long elapsedMs = (now >= crashCountdownStartMs) ? (long)(now - crashCountdownStartMs) : 0L;
+    long remMs = (long)CRASH_COUNTDOWN_MS - elapsedMs;
+    if (remMs <= 0) {
+      portENTER_CRITICAL(&crashMux);
+      crashState = CRASH_SOS;
+      crashCountdownSec = 0;
+      portEXIT_CRITICAL(&crashMux);
+      staticUiDrawn = false;
+      triggerBeep(500);
+    } else {
+      crashCountdownSec = constrain((int)((remMs + 999) / 1000), 1, 15);
+      if (now - lastCrashBeepMs >= 1000) {
+        lastCrashBeepMs = now;
+        triggerBeep(180);
+      }
+    }
+  }
+
+  bool bannerVisible = (now < alertBannerUntilMs && activeAlertBanner.length() > 0);
+  if (prevAlertBannerVisible && !bannerVisible) {
+    activeAlertBanner = "";
+    navDirty = true;
+  }
+  prevAlertBannerVisible = bannerVisible;
+
+  if (!crashAlert && speedLimitKmh > 0 && currentSpeed > speedLimitKmh) {
+    if (now - lastOverspeedBeepMs >= OVERSPEED_CHIRP_MS) {
+      lastOverspeedBeepMs = now;
+      triggerBeep(90);
+    }
   }
 
   handleButton();
@@ -1495,14 +2449,37 @@ void loop() {
     }
   }
 
+  bool popupVisible = (now < popupUntilMs && popupTitle.length() > 0);
+  if (prevPopupVisible && !popupVisible) {
+    popupTitle = "";
+    popupBody = "";
+    popupDrawn = false;
+    staticUiDrawn = false;
+  }
+  prevPopupVisible = popupVisible;
+
   if (now - lastUiMs >= 25) {
     lastUiMs = now;
     if (crashAlert) {
       renderCrashAlert();
+    } else if (popupVisible) {
+      if (!popupDrawn) {
+        tft.fillRoundRect(76, 98, 328, 124, 14, T->panel);
+        tft.drawRoundRect(76, 98, 328, 124, 14, T->primary);
+        tft.drawRoundRect(78, 100, 324, 120, 12, T->dim);
+        tft.setTextDatum(MC_DATUM);
+        tft.setTextColor(T->primary, T->panel);
+        tft.drawString(popupTitle.substring(0, 22), 240, 134, 4);
+        tft.setTextColor(TFT_WHITE, T->panel);
+        tft.drawString(popupBody.substring(0, 26), 240, 182, 2);
+        popupDrawn = true;
+      }
     } else if (uiMode == 0) {
       updateBikeMode();
-    } else {
+    } else if (uiMode == 1) {
       updateMapMode();
+    } else {
+      updateInsightsMode();
     }
   }
 
@@ -1510,13 +2487,17 @@ void loop() {
   static int lastSentPitch = 999;
   static int lastSentSpeed = -1;
   static bool lastSentCrash = false;
+  static uint8_t lastSentCrashState = 0;
+  static int lastSentCrashSec = 0;
   int curLeanInt = (int)round(leanAngle);
   int curPitchInt = (int)round(pitchAngle);
   bool fastChanged = bleConnected && (
     abs(curLeanInt - lastSentLean) >= 2 ||
     abs(curPitchInt - lastSentPitch) >= 2 ||
     currentSpeed != lastSentSpeed ||
-    crashAlert != lastSentCrash
+    crashAlert != lastSentCrash ||
+    crashState != lastSentCrashState ||
+    crashCountdownSec != lastSentCrashSec
   );
   if ((now - lastBleMs >= 1000) || (fastChanged && now - lastBleMs >= 80)) {
     lastBleMs = now;
@@ -1524,6 +2505,8 @@ void loop() {
     lastSentPitch = curPitchInt;
     lastSentSpeed = currentSpeed;
     lastSentCrash = crashAlert;
+    lastSentCrashState = crashState;
+    lastSentCrashSec = crashCountdownSec;
     sendBleTelemetry();
   }
 }

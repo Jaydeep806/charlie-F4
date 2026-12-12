@@ -1,5 +1,33 @@
 import { BLE_CONFIG, MAP_BOUNDS } from '../constants/ble';
-import { MapPoint, NavCommand } from '../types/cluster';
+import { MapPoint, NavCommand, SpeedUnit } from '../types/cluster';
+
+const KM_TO_MI = 0.621371;
+
+export function convertSpeedForUnit(kmh: number, unit: SpeedUnit): number {
+  return unit === 'MPH' ? Math.round(kmh * KM_TO_MI) : Math.round(kmh);
+}
+
+export function convertDistanceForUnit(km: number, unit: SpeedUnit): number {
+  return unit === 'MPH' ? km * KM_TO_MI : km;
+}
+
+export function getSpeedUnitLabel(unit: SpeedUnit): string {
+  return unit === 'MPH' ? 'mph' : 'km/h';
+}
+
+export function getDistanceUnitLabel(unit: SpeedUnit): string {
+  return unit === 'MPH' ? 'mi' : 'km';
+}
+
+export function parseNavDistanceMeters(distanceLabel: string): number | null {
+  const cleaned = distanceLabel.trim().toLowerCase();
+  if (!cleaned || cleaned === '--') return null;
+  const val = parseFloat(cleaned);
+  if (!Number.isFinite(val) || val <= 0) return null;
+  if (cleaned.includes('km')) return Math.round(val * 1000);
+  if (cleaned.includes('mi')) return Math.round(val * 1609.34);
+  return Math.round(val);
+}
 
 export function clamp(value: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, value));

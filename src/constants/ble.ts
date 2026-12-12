@@ -28,4 +28,5 @@ export const CLUSTER_THEMES = [
 export const CLUSTER_DISPLAY_MODES = [
   { id: 0 as const, label: 'Bike Gauges' },
   { id: 1 as const, label: 'Route Map' },
+  { id: 2 as const, label: 'Insights' },
 ] as const;

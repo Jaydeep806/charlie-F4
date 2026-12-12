@@ -15,11 +15,17 @@ import {
 import Svg, { Circle, Line, Path } from 'react-native-svg';
 import { ClusterMapPreview } from '../components/ClusterMapPreview';
 import { ClusterModeCard } from '../components/ClusterModeCard';
+import { InsightsCard } from '../components/InsightsCard';
 import { NavArrow } from '../components/NavArrow';
 import { RadialClusterCard } from '../components/RadialClusterCard';
 import { VehicleStageCard } from '../components/VehicleStageCard';
 import { THEME } from '../constants/theme';
 import { bleService } from '../services/bleService';
+import {
+  convertSpeedForUnit,
+  getSpeedUnitLabel,
+  parseNavDistanceMeters,
+} from '../services/mapUtils';
 import { useClusterStore } from '../store/useClusterStore';
 
 type RootTabParamList = {
@@ -36,20 +42,64 @@ export const DashboardScreen: React.FC = () => {
   const isDemoRunning = useClusterStore((s) => s.isDemoRunning);
   const buzzerMuted = useClusterStore((s) => s.buzzerMuted);
   const setScanModalOpen = useClusterStore((s) => s.setScanModalOpen);
-  const triggerCrashTest = useClusterStore((s) => s.triggerCrashTest);
+  const speedSourceMode = useClusterStore((s) => s.speedSourceMode);
+  const liveGpsSpeedKmh = useClusterStore((s) => s.liveGpsSpeedKmh);
+  const speedLimitKmh = useClusterStore((s) => s.speedLimitKmh);
+  const speedUnit = useClusterStore((s) => s.speedUnit);
+  const emergencyContactName = useClusterStore((s) => s.emergencyContactName);
+  const emergencyContactPhone = useClusterStore((s) => s.emergencyContactPhone);
+  const dismissedLowFuel = useClusterStore((s) => s.dismissedLowFuel);
+  const dismissedLowBatt = useClusterStore((s) => s.dismissedLowBatt);
+  const setSafetyModalOpen = useClusterStore((s) => s.setSafetyModalOpen);
+  const dismissLowFuelAlert = useClusterStore((s) => s.dismissLowFuelAlert);
+  const dismissLowBattAlert = useClusterStore((s) => s.dismissLowBattAlert);
 
   const isConnected = connectionStatus === 'connected';
   const hasHardwareSpeed = telemetry.speed !== null;
   const resolvedSpeed = hasHardwareSpeed
     ? telemetry.speed!
+    : speedSourceMode === 'GPS' && liveGpsSpeedKmh !== null
+    ? liveGpsSpeedKmh
     : activeNav.speed !== undefined
     ? activeNav.speed
     : 0;
   const speedSourceLabel = hasHardwareSpeed
-    ? 'HARDWARE RX'
+    ? telemetry.speedSource === 'GPS'
+      ? telemetry.gpsFresh === false
+        ? 'GPS WAIT'
+        : 'GPS LIVE'
+      : 'IMU LIVE'
+    : speedSourceMode === 'GPS' && liveGpsSpeedKmh !== null
+    ? 'PHONE GPS'
     : activeNav.speed !== undefined
     ? 'NAV SYNC'
     : 'IDLE';
+
+  const showLowFuelBanner =
+    isConnected && telemetry.fuel < 15 && !dismissedLowFuel;
+  const showLowBattBanner =
+    isConnected &&
+    telemetry.batt > 0.2 &&
+    telemetry.battPct < 20 &&
+    telemetry.charging === 0 &&
+    !dismissedLowBatt;
+  const isVerifyingCrash = telemetry.crashState === 1;
+  const navMeters = parseNavDistanceMeters(activeNav.distance);
+  const isTurnNow =
+    navMeters !== null &&
+    navMeters > 0 &&
+    navMeters <= 60 &&
+    (activeNav.direction === 'LEFT' ||
+      activeNav.direction === 'RIGHT' ||
+      activeNav.direction === 'STRAIGHT');
+  const navProgressPct =
+    activeNav.direction === 'ARRIVED'
+      ? 100
+      : navMeters !== null
+      ? Math.max(12, Math.min(100, Math.round((1 - Math.min(navMeters, 500) / 500) * 100)))
+      : activeNav.points && activeNav.points.length > 0
+      ? 55
+      : 12;
 
   // Staggered cockpit boot-up animation (6 cards)
   const cardAnims = useRef([
@@ -178,46 +228,112 @@ export const DashboardScreen: React.FC = () => {
         </View>
       </Animated.View>
 
-      {/* 1. Crash Guard Card */}
-      <Animated.View style={[styles.crashGuardCard, cardStyle(cardAnims[1])]}>
-        <View style={styles.crashGuardLeft}>
-          <View style={styles.crashIconBox}>
-            <Svg width={20} height={20} viewBox="0 0 24 24" fill="none">
-              <Path
-                d="M12 2L4 5V11.09C4 16.14 7.41 20.85 12 22C16.59 20.85 20 16.14 20 11.09V5L12 2Z"
-                fill={THEME.colors.critical}
-              />
-              <Line
-                x1="12"
-                y1="8"
-                x2="12"
-                y2="13"
-                stroke="#1B1B1B"
-                strokeWidth={2.2}
-                strokeLinecap="round"
-              />
-              <Circle cx="12" cy="16" r="1.2" fill="#1B1B1B" />
-            </Svg>
-          </View>
-          <View>
-            <Text style={styles.crashTitle}>Crash Guard</Text>
-            <Text style={styles.crashSubtitle}>
-              MPU6050 active • Tilt &amp; impact
-            </Text>
-          </View>
-        </View>
-
+      {/* 1. Crash Guard & Safety Settings Card */}
+      <Animated.View style={cardStyle(cardAnims[1])}>
         <Pressable
           style={({ pressed }) => [
-            styles.limeTogglePill,
-            pressed && { opacity: 0.78, transform: [{ scale: 0.95 }] },
+            styles.crashGuardCard,
+            isVerifyingCrash && styles.crashGuardVerifying,
+            pressed && { opacity: 0.9 },
           ]}
-          hitSlop={8}
-          onPress={triggerCrashTest}
+          onPress={() => setSafetyModalOpen(true)}
         >
-          <View style={styles.limeToggleKnob} />
+          <View style={styles.crashGuardLeft}>
+            <View style={styles.crashIconBox}>
+              <Svg width={20} height={20} viewBox="0 0 24 24" fill="none">
+                <Path
+                  d="M12 2L4 5V11.09C4 16.14 7.41 20.85 12 22C16.59 20.85 20 16.14 20 11.09V5L12 2Z"
+                  fill={
+                    isVerifyingCrash
+                      ? THEME.colors.warning
+                      : THEME.colors.critical
+                  }
+                />
+                <Line
+                  x1="12"
+                  y1="8"
+                  x2="12"
+                  y2="13"
+                  stroke="#1B1B1B"
+                  strokeWidth={2.2}
+                  strokeLinecap="round"
+                />
+                <Circle cx="12" cy="16" r="1.2" fill="#1B1B1B" />
+              </Svg>
+            </View>
+            <View style={{ flex: 1 }}>
+              <Text style={styles.crashTitle}>
+                {isVerifyingCrash
+                  ? 'Verifying 5s Tilt / Stationary...'
+                  : 'Crash Guard & Safety'}
+              </Text>
+              <Text style={styles.crashSubtitle} numberOfLines={1}>
+                {isVerifyingCrash
+                  ? 'Stand bike upright to cancel automatically'
+                  : `${speedSourceMode} • Limit: ${
+                      speedLimitKmh === 0
+                        ? 'OFF'
+                        : `${convertSpeedForUnit(speedLimitKmh, speedUnit)} ${getSpeedUnitLabel(speedUnit)}`
+                    } • SOS: ${
+                      emergencyContactName ||
+                      emergencyContactPhone ||
+                      'Tap to set'
+                    }`}
+              </Text>
+            </View>
+          </View>
+
+          <Pressable
+            style={({ pressed }) => [
+              styles.limeTogglePill,
+              pressed && { opacity: 0.78, transform: [{ scale: 0.95 }] },
+            ]}
+            hitSlop={8}
+            onPress={() => void bleService.triggerCrashTest()}
+          >
+            <View style={styles.limeToggleKnob} />
+          </Pressable>
         </Pressable>
       </Animated.View>
+
+      {/* One-Shot Low Fuel / Low Battery Alert Banners */}
+      {showLowFuelBanner && (
+        <View style={styles.warningBanner}>
+          <View style={styles.warningBannerTextWrap}>
+            <Text style={styles.warningBannerTitle}>
+              LOW FUEL ALERT ({telemetry.fuel}%)
+            </Text>
+            <Text style={styles.warningBannerSub}>
+              Refuel soon — tank level dropped below 15%.
+            </Text>
+          </View>
+          <Pressable
+            style={styles.warningDismissBtn}
+            onPress={dismissLowFuelAlert}
+          >
+            <Text style={styles.warningDismissText}>Dismiss</Text>
+          </Pressable>
+        </View>
+      )}
+
+      {showLowBattBanner && (
+        <View style={[styles.warningBanner, styles.criticalBanner]}>
+          <View style={styles.warningBannerTextWrap}>
+            <Text style={[styles.warningBannerTitle, { color: THEME.colors.critical }]}>
+              LOW BATTERY ({telemetry.batt.toFixed(1)}V • {telemetry.battPct}%)
+            </Text>
+            <Text style={styles.warningBannerSub}>
+              Battery dropped below 20% while discharging.
+            </Text>
+          </View>
+          <Pressable
+            style={styles.warningDismissBtn}
+            onPress={dismissLowBattAlert}
+          >
+            <Text style={styles.warningDismissText}>Dismiss</Text>
+          </Pressable>
+        </View>
+      )}
 
       {/* 2. Hero 3D Vehicle Stage Card */}
       <Animated.View style={cardStyle(cardAnims[2])}>
@@ -243,13 +359,20 @@ export const DashboardScreen: React.FC = () => {
         <RadialClusterCard
           speed={resolvedSpeed}
           speedSourceLabel={speedSourceLabel}
+          unit={speedUnit}
+          speedLimit={speedLimitKmh}
+          overspeed={telemetry.overspeed}
           fuel={telemetry.fuel}
+          dte={telemetry.dte}
           batt={telemetry.batt}
           battPct={telemetry.battPct}
           charging={telemetry.charging}
           isConnected={isConnected}
         />
       </Animated.View>
+
+      {/* 3B. Phase 3 Trip Computer, Range, Max Lean, Score & Battery Health */}
+      <InsightsCard />
 
       {/* 4. Buzzer Mute & Riding/Display Mode Switcher (Below Speed) */}
       <Animated.View style={cardStyle(cardAnims[4])}>
@@ -263,8 +386,20 @@ export const DashboardScreen: React.FC = () => {
           <View style={styles.mapHeaderText}>
             <View style={styles.mapHeaderTop}>
               <Text style={styles.mapDistText}>{activeNav.distance}</Text>
-              <View style={styles.dirBadge}>
-                <Text style={styles.dirBadgeText}>{activeNav.direction}</Text>
+              <View
+                style={[
+                  styles.dirBadge,
+                  isTurnNow && { backgroundColor: THEME.colors.warningDim },
+                ]}
+              >
+                <Text
+                  style={[
+                    styles.dirBadgeText,
+                    isTurnNow && { color: THEME.colors.warning },
+                  ]}
+                >
+                  {isTurnNow ? 'TURN NOW!' : activeNav.direction}
+                </Text>
               </View>
             </View>
             <Text style={styles.mapSubText} numberOfLines={1}>
@@ -328,18 +463,18 @@ export const DashboardScreen: React.FC = () => {
                 style={[
                   styles.progressFill,
                   {
-                    width:
-                      activeNav.direction === 'ARRIVED'
-                        ? '100%'
-                        : activeNav.points && activeNav.points.length > 0
-                        ? '66%'
-                        : '12%',
+                    width: `${navProgressPct}%`,
+                    backgroundColor: isTurnNow
+                      ? THEME.colors.warning
+                      : THEME.colors.accent,
                   },
                 ]}
               />
             </View>
             <Text style={styles.progressMeta}>
-              {activeNav.speed !== undefined ? `${activeNav.speed} km/h` : '--'}
+              {activeNav.speed !== undefined
+                ? `${convertSpeedForUnit(activeNav.speed, speedUnit)} ${getSpeedUnitLabel(speedUnit)}`
+                : '--'}
             </Text>
           </View>
         </View>
@@ -464,6 +599,52 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 11,
+    flex: 1,
+    paddingRight: 10,
+  },
+  crashGuardVerifying: {
+    borderColor: THEME.colors.warning,
+  },
+  warningBanner: {
+    backgroundColor: THEME.colors.warningDim,
+    borderColor: THEME.colors.warning,
+    borderWidth: 1,
+    borderRadius: 16,
+    paddingHorizontal: 14,
+    paddingVertical: 11,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 10,
+  },
+  criticalBanner: {
+    backgroundColor: THEME.colors.criticalDim,
+    borderColor: THEME.colors.critical,
+  },
+  warningBannerTextWrap: {
+    flex: 1,
+  },
+  warningBannerTitle: {
+    color: THEME.colors.warning,
+    fontSize: 12,
+    fontWeight: '800',
+    letterSpacing: 0.4,
+  },
+  warningBannerSub: {
+    color: THEME.colors.textPrimary,
+    fontSize: 11,
+    marginTop: 2,
+  },
+  warningDismissBtn: {
+    backgroundColor: 'rgba(0, 0, 0, 0.35)',
+    borderRadius: THEME.radius.pill,
+    paddingHorizontal: 11,
+    paddingVertical: 6,
+  },
+  warningDismissText: {
+    color: THEME.colors.textPrimary,
+    fontSize: 11,
+    fontWeight: '700',
   },
   crashIconBox: {
     width: 36,

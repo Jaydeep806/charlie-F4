@@ -11,12 +11,14 @@ import {
 import Svg, { Line, Path, Polygon, Polyline } from 'react-native-svg';
 import { CrashAlertModal } from './src/components/CrashAlertModal';
 import { DeviceScanModal } from './src/components/DeviceScanModal';
+import { SafetySettingsModal } from './src/components/SafetySettingsModal';
 import { StatusHeader } from './src/components/StatusHeader';
 import { THEME } from './src/constants/theme';
 import { DashboardScreen } from './src/screens/DashboardScreen';
 import { DiagnosticsScreen } from './src/screens/DiagnosticsScreen';
 import { NavigationScreen } from './src/screens/NavigationScreen';
 import { bleService } from './src/services/bleService';
+import { initSpeedStreamer } from './src/services/speedService';
 import { useClusterStore } from './src/store/useClusterStore';
 
 type RootTabParamList = {
@@ -98,6 +100,8 @@ function renderTabIcon(routeName: keyof RootTabParamList, color: string) {
 const MainLayout: React.FC = () => {
   const scanModalOpen = useClusterStore((s) => s.scanModalOpen);
   const setScanModalOpen = useClusterStore((s) => s.setScanModalOpen);
+  const safetyModalOpen = useClusterStore((s) => s.safetyModalOpen);
+  const setSafetyModalOpen = useClusterStore((s) => s.setSafetyModalOpen);
   const insets = useSafeAreaInsets();
   const bottomInset = Math.max(insets.bottom, 10);
 
@@ -164,6 +168,10 @@ const MainLayout: React.FC = () => {
         visible={scanModalOpen}
         onClose={() => setScanModalOpen(false)}
       />
+      <SafetySettingsModal
+        visible={safetyModalOpen}
+        onClose={() => setSafetyModalOpen(false)}
+      />
       <CrashAlertModal />
     </SafeAreaView>
   );
@@ -171,9 +179,11 @@ const MainLayout: React.FC = () => {
 
 export default function App() {
   useEffect(() => {
-    const unsubscribe = bleService.initBluetoothStateListener();
+    const unsubscribeBt = bleService.initBluetoothStateListener();
+    const unsubscribeSpeed = initSpeedStreamer();
     return () => {
-      unsubscribe();
+      unsubscribeSpeed();
+      unsubscribeBt();
     };
   }, []);
 

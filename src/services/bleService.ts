@@ -16,8 +16,11 @@ import { useClusterStore } from '../store/useClusterStore';
 import {
   ClusterDisplayMode,
   ClusterThemeId,
+  CrashState,
   NavCommand,
   ScannedDevice,
+  SpeedSourceMode,
+  SpeedUnit,
   TelemetryData,
 } from '../types/cluster';
 import { formatNavPayload } from './mapUtils';
@@ -189,11 +192,73 @@ function parseTelemetryPayload(
     }
 
     let uiMode: ClusterDisplayMode | null = null;
-    if (parsed.mode === 0 || parsed.mode === 1) {
+    if (parsed.mode === 0 || parsed.mode === 1 || parsed.mode === 2) {
       uiMode = parsed.mode;
-    } else if (parsed.uiMode === 0 || parsed.uiMode === 1) {
+    } else if (
+      parsed.uiMode === 0 ||
+      parsed.uiMode === 1 ||
+      parsed.uiMode === 2
+    ) {
       uiMode = parsed.uiMode;
     }
+
+    const rawSpeedSource = parsed.speedSource;
+    const speedSource: SpeedSourceMode | null =
+      rawSpeedSource === 'GPS' || rawSpeedSource === 'IMU'
+        ? rawSpeedSource
+        : null;
+
+    const gpsFresh: boolean | null =
+      typeof parsed.gpsFresh === 'number' || typeof parsed.gpsFresh === 'boolean'
+        ? parsed.gpsFresh === 1 || parsed.gpsFresh === true
+        : null;
+
+    const spdLimit =
+      typeof parsed.spdLimit === 'number' && Number.isFinite(parsed.spdLimit)
+        ? Math.max(0, Math.min(140, Math.round(parsed.spdLimit)))
+        : null;
+
+    const overspeed =
+      parsed.overspeed === 1 || parsed.overspeed === true;
+
+    const rawCrashState = parsed.crashState;
+    const crashState: CrashState =
+      rawCrashState === 1 || rawCrashState === 2 || rawCrashState === 3
+        ? rawCrashState
+        : crash === 1
+        ? 3
+        : 0;
+
+    const crashSec =
+      typeof parsed.crashSec === 'number' && Number.isFinite(parsed.crashSec)
+        ? Math.max(0, Math.round(parsed.crashSec))
+        : null;
+
+    const numOrNull = (val: unknown, decimals = 0): number | null => {
+      if (typeof val !== 'number' || !Number.isFinite(val)) return null;
+      return decimals > 0 ? Number(val.toFixed(decimals)) : Math.round(val);
+    };
+
+    const odo = numOrNull(parsed.odo, 1);
+    const tripA = numOrNull(parsed.tripA, 1);
+    const tripB = numOrNull(parsed.tripB, 1);
+    const maxSpd = numOrNull(parsed.maxSpd);
+    const avgSpd = numOrNull(parsed.avgSpd);
+    const rideSec = numOrNull(parsed.rideSec);
+    const dte = numOrNull(parsed.dte);
+    const maxL = numOrNull(parsed.maxL);
+    const maxR = numOrNull(parsed.maxR);
+    const slope = numOrNull(parsed.slope);
+    const score = numOrNull(parsed.score);
+    const svcKm = numOrNull(parsed.svcKm);
+    const minBatt = numOrNull(parsed.minBatt, 1);
+    const battWeak = parsed.battWeak === 1 || parsed.battWeak === true;
+    const unit: SpeedUnit | null =
+      parsed.unit === 'MPH' || parsed.unit === 'KMH' ? parsed.unit : null;
+    const autoNight: boolean | null =
+      typeof parsed.autoNight === 'number' || typeof parsed.autoNight === 'boolean'
+        ? parsed.autoNight === 1 || parsed.autoNight === true
+        : null;
 
     return {
       fuel,
@@ -203,10 +268,32 @@ function parseTelemetryPayload(
       lean,
       pitch,
       crash,
+      crashState,
+      crashSec,
       speed,
+      speedSource,
+      gpsFresh,
+      spdLimit,
+      overspeed,
       theme,
       muted,
       uiMode,
+      odo,
+      tripA,
+      tripB,
+      maxSpd,
+      avgSpd,
+      rideSec,
+      dte,
+      maxL,
+      maxR,
+      slope,
+      score,
+      svcKm,
+      minBatt,
+      battWeak,
+      unit,
+      autoNight,
     };
   } catch {
     return null;
@@ -648,6 +735,13 @@ export const bleService = {
       );
       store.appendLog('INFO', 'Subscribed to telemetry notifications (1 Hz).');
 
+      // Sync preferred speed source and local clock right after connecting
+      const now = new Date();
+      const hh = String(now.getHours()).padStart(2, '0');
+      const mm = String(now.getMinutes()).padStart(2, '0');
+      void this.writeRawPayload(`SPEEDSRC|${store.speedSourceMode}`);
+      void this.writeRawPayload(`TIME|${hh}:${mm}`);
+
       return { ok: true };
     } catch (err) {
       cleanupSubscriptions();
@@ -812,6 +906,167 @@ export const bleService = {
     const ok = await this.writeRawPayload(`MODE|${mode}`);
     if (ok) {
       store.setClusterDisplayMode(mode);
+    }
+    return ok;
+  },
+
+  async setSpeedSource(source: SpeedSourceMode): Promise<boolean> {
+    const store = useClusterStore.getState();
+    store.setSpeedSourceMode(source);
+    if (store.connectionStatus !== 'connected') {
+      return false;
+    }
+    const ok = await this.writeRawPayload(`SPEEDSRC|${source}`);
+    if (ok) {
+      store.appendLog('INFO', `Speed source set to ${source}.`);
+    }
+    return ok;
+  },
+
+  async sendSpeed(kmh: number): Promise<boolean> {
+    const clamped = Math.max(0, Math.min(140, Math.round(kmh)));
+    return this.writeRawPayload(`SPEED|${clamped}`);
+  },
+
+  async setSpeedLimit(limitKmh: number): Promise<boolean> {
+    const store = useClusterStore.getState();
+    const normalized = limitKmh <= 0 ? 0 : Math.max(20, Math.min(140, Math.round(limitKmh)));
+    store.setSpeedLimitKmh(normalized);
+    if (store.connectionStatus !== 'connected') {
+      return false;
+    }
+    const ok = await this.writeRawPayload(`LIMIT|${normalized}`);
+    if (ok) {
+      store.appendLog(
+        'INFO',
+        normalized === 0
+          ? 'Overspeed limit disabled.'
+          : `Overspeed limit set to ${normalized} km/h.`
+      );
+    }
+    return ok;
+  },
+
+  async acknowledgeCrash(): Promise<boolean> {
+    const store = useClusterStore.getState();
+    store.dismissCrashAlert();
+    if (store.connectionStatus !== 'connected') {
+      return false;
+    }
+    const ok = await this.writeRawPayload('CRASH|ACK');
+    if (ok) {
+      store.appendLog('INFO', 'Crash alert acknowledged (CRASH|ACK).');
+    }
+    return ok;
+  },
+
+  async triggerCrashTest(): Promise<boolean> {
+    const store = useClusterStore.getState();
+    if (store.connectionStatus !== 'connected') {
+      store.triggerCrashTest();
+      return true;
+    }
+    const ok = await this.writeRawPayload('CRASH|TEST');
+    if (ok) {
+      store.appendLog('INFO', 'Hardware crash countdown test triggered.');
+    }
+    return ok;
+  },
+
+  async resetTrip(trip: 'A' | 'B'): Promise<boolean> {
+    const store = useClusterStore.getState();
+    if (store.connectionStatus !== 'connected') return false;
+    const ok = await this.writeRawPayload(`TRIP|RESET|${trip}`);
+    if (ok) {
+      store.appendLog('INFO', `Trip ${trip} reset requested.`);
+    }
+    return ok;
+  },
+
+  async resetMaxLean(): Promise<boolean> {
+    const store = useClusterStore.getState();
+    if (store.connectionStatus !== 'connected') return false;
+    const ok = await this.writeRawPayload('LEAN|RESET');
+    if (ok) {
+      store.appendLog('INFO', 'Max lean peaks reset.');
+    }
+    return ok;
+  },
+
+  async resetServiceReminder(): Promise<boolean> {
+    const store = useClusterStore.getState();
+    if (store.connectionStatus !== 'connected') return false;
+    const ok = await this.writeRawPayload('SVC|RESET');
+    if (ok) {
+      store.appendLog('INFO', 'Service reminder reset (+1000 km).');
+    }
+    return ok;
+  },
+
+  async setTankFullRange(km: number): Promise<boolean> {
+    const store = useClusterStore.getState();
+    const clamped = Math.max(50, Math.min(600, Math.round(km)));
+    store.setTankFullRangeKm(clamped);
+    if (store.connectionStatus !== 'connected') return false;
+    const ok = await this.writeRawPayload(`TANK|${clamped}`);
+    if (ok) {
+      store.appendLog('INFO', `Tank full-range calibrated to ${clamped} km.`);
+    }
+    return ok;
+  },
+
+  async setSpeedUnit(unit: SpeedUnit): Promise<boolean> {
+    const store = useClusterStore.getState();
+    store.setSpeedUnit(unit);
+    if (store.connectionStatus !== 'connected') return false;
+    const ok = await this.writeRawPayload(`UNIT|${unit}`);
+    if (ok) {
+      store.appendLog('INFO', `Cluster units set to ${unit}.`);
+    }
+    return ok;
+  },
+
+  async setAutoNightTheme(enabled: boolean): Promise<boolean> {
+    const store = useClusterStore.getState();
+    store.setAutoNightTheme(enabled);
+    if (store.connectionStatus !== 'connected') return false;
+    const ok = await this.writeRawPayload(`AUTONIGHT|${enabled ? 1 : 0}`);
+    if (ok) {
+      store.appendLog('INFO', `Auto Night theme ${enabled ? 'enabled' : 'disabled'}.`);
+    }
+    return ok;
+  },
+
+  async sendClusterCallAlert(callerName: string): Promise<boolean> {
+    const clean = callerName.replace(/\|/g, ' ').trim() || 'Incoming Call';
+    return this.writeRawPayload(`CALL|${clean}`);
+  },
+
+  async sendClusterMessageAlert(sender: string, text: string): Promise<boolean> {
+    const s = sender.replace(/\|/g, ' ').trim() || 'Message';
+    const t = text.replace(/\|/g, ' ').trim() || 'New notification';
+    return this.writeRawPayload(`MSG|${s}|${t}`);
+  },
+
+  async startClusterOtaAp(): Promise<boolean> {
+    const store = useClusterStore.getState();
+    if (store.connectionStatus !== 'connected') return false;
+    const ok = await this.writeRawPayload('OTA|AP');
+    if (ok) {
+      store.appendLog('INFO', 'Cluster entering WiFi OTA AP mode (CharlieF4-OTA).');
+    }
+    return ok;
+  },
+
+  async startClusterOtaSta(ssid: string, password: string): Promise<boolean> {
+    const store = useClusterStore.getState();
+    if (store.connectionStatus !== 'connected') return false;
+    const cleanSsid = ssid.replace(/\|/g, ' ').trim();
+    const cleanPass = password.replace(/\|/g, ' ').trim();
+    if (!cleanSsid) return false;
+    const ok = await this.writeRawPayload(`OTA|STA|${cleanSsid}|${cleanPass}`);
+    if (ok) {
+      store.appendLog('INFO', `Cluster entering WiFi OTA STA mode (${cleanSsid}).`);
     }
     return ok;
   },
