@@ -80,8 +80,10 @@ export const VehicleStageCard: React.FC<VehicleStageCardProps> = ({
   const primaryAngle = showingPitch ? effectivePitch : effectiveRoll;
   const isTiltAlert =
     crash === 1 ||
-    Math.abs(clampedLean) > 45 ||
-    Math.abs(effectivePitch) > 45;
+    Math.abs(clampedLean) >= 50 ||
+    Math.abs(clampedPitch) >= 50 ||
+    Math.abs(effectiveRoll) >= 50 ||
+    Math.abs(effectivePitch) >= 50;
 
   const formattedAngle =
     primaryAngle > 0 ? `+${primaryAngle}°` : `${primaryAngle}°`;

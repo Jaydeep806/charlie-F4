@@ -215,53 +215,64 @@ export const useClusterStore = create<ClusterState>((set) => ({
   setScanError: (scanError) => set({ scanError }),
 
   updateTelemetry: (data) =>
-    set((state) => ({
-      telemetry: {
-        ...state.telemetry,
-        ...data,
-        lastUpdated: Date.now(),
-      },
-      activeTheme:
-        data.theme !== undefined && data.theme !== null
-          ? data.theme
-          : state.activeTheme,
-      buzzerMuted:
-        data.muted !== undefined && data.muted !== null
-          ? data.muted
-          : state.buzzerMuted,
-      clusterDisplayMode:
-        data.uiMode !== undefined && data.uiMode !== null
-          ? data.uiMode
-          : state.clusterDisplayMode,
-      speedSourceMode:
-        data.speedSource !== undefined && data.speedSource !== null
-          ? data.speedSource
-          : state.speedSourceMode,
-      speedLimitKmh:
-        data.spdLimit !== undefined && data.spdLimit !== null
-          ? data.spdLimit
-          : state.speedLimitKmh,
-      speedUnit:
-        data.unit !== undefined && data.unit !== null
-          ? data.unit
-          : state.speedUnit,
-      autoNightTheme:
-        data.autoNight !== undefined && data.autoNight !== null
-          ? data.autoNight
-          : state.autoNightTheme,
-      // Reset crash acknowledgment & SOS flag once hardware explicitly clears crash back to 0
-      crashDismissedAt: data.crash === 0 ? null : state.crashDismissedAt,
-      crashSosSentAt: data.crash === 0 ? null : state.crashSosSentAt,
-      dismissedLowFuel:
-        data.fuel !== undefined && data.fuel >= 20
-          ? false
-          : state.dismissedLowFuel,
-      dismissedLowBatt:
-        (data.battPct !== undefined && data.battPct >= 25) ||
-        data.charging === 1
-          ? false
-          : state.dismissedLowBatt,
-    })),
+    set((state) => {
+      const nextLean = data.lean !== undefined ? data.lean : state.telemetry.lean;
+      const nextPitch =
+        data.pitch !== undefined ? data.pitch : state.telemetry.pitch;
+      const anyAxisAtCrash =
+        Math.abs(nextLean) >= 50 ||
+        (nextPitch !== null && Math.abs(nextPitch) >= 50);
+
+      return {
+        telemetry: {
+          ...state.telemetry,
+          ...data,
+          lastUpdated: Date.now(),
+        },
+        activeTheme:
+          data.theme !== undefined && data.theme !== null
+            ? data.theme
+            : state.activeTheme,
+        buzzerMuted:
+          data.muted !== undefined && data.muted !== null
+            ? data.muted
+            : state.buzzerMuted,
+        clusterDisplayMode:
+          data.uiMode !== undefined && data.uiMode !== null
+            ? data.uiMode
+            : state.clusterDisplayMode,
+        speedSourceMode:
+          data.speedSource !== undefined && data.speedSource !== null
+            ? data.speedSource
+            : state.speedSourceMode,
+        speedLimitKmh:
+          data.spdLimit !== undefined && data.spdLimit !== null
+            ? data.spdLimit
+            : state.speedLimitKmh,
+        speedUnit:
+          data.unit !== undefined && data.unit !== null
+            ? data.unit
+            : state.speedUnit,
+        autoNightTheme:
+          data.autoNight !== undefined && data.autoNight !== null
+            ? data.autoNight
+            : state.autoNightTheme,
+        // Reset crash acknowledgment & SOS flag once hardware clears crash and tilt returns < 50 deg
+        crashDismissedAt:
+          data.crash === 0 && !anyAxisAtCrash ? null : state.crashDismissedAt,
+        crashSosSentAt:
+          data.crash === 0 && !anyAxisAtCrash ? null : state.crashSosSentAt,
+        dismissedLowFuel:
+          data.fuel !== undefined && data.fuel >= 20
+            ? false
+            : state.dismissedLowFuel,
+        dismissedLowBatt:
+          (data.battPct !== undefined && data.battPct >= 25) ||
+          data.charging === 1
+            ? false
+            : state.dismissedLowBatt,
+      };
+    }),
 
   triggerCrashTest: () =>
     set((state) => ({

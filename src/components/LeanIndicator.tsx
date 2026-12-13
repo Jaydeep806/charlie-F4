@@ -10,7 +10,7 @@ interface LeanIndicatorProps {
 
 export const LeanIndicator: React.FC<LeanIndicatorProps> = ({ lean, crash }) => {
   const clampedLean = Math.max(-90, Math.min(90, lean));
-  const isTiltAlert = crash === 1 || Math.abs(clampedLean) > 45;
+  const isTiltAlert = crash === 1 || Math.abs(clampedLean) >= 50;
   const statusColor = isTiltAlert
     ? THEME.colors.critical
     : Math.abs(clampedLean) > 30

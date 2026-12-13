@@ -19,6 +19,7 @@ const CrashAlertContent: React.FC = () => {
   const crashState = useClusterStore((s) => s.telemetry.crashState);
   const crashSec = useClusterStore((s) => s.telemetry.crashSec);
   const lean = useClusterStore((s) => s.telemetry.lean);
+  const pitch = useClusterStore((s) => s.telemetry.pitch);
   const speed = useClusterStore((s) => s.telemetry.speed);
   const connectionStatus = useClusterStore((s) => s.connectionStatus);
   const buzzerMuted = useClusterStore((s) => s.buzzerMuted);
@@ -185,6 +186,10 @@ const CrashAlertContent: React.FC = () => {
     void bleService.acknowledgeCrash();
   };
 
+  const showingPitchAngle =
+    pitch !== null && Math.abs(pitch) > Math.abs(lean) + 2;
+  const shownAngle = showingPitchAngle ? -pitch : lean;
+
   return (
     <View
       style={[
@@ -261,9 +266,11 @@ const CrashAlertContent: React.FC = () => {
         </Text>
 
         <View style={styles.angleCard}>
-          <Text style={styles.angleLabel}>LIVE ROLL ANGLE</Text>
+          <Text style={styles.angleLabel}>
+            {showingPitchAngle ? 'LIVE PITCH ANGLE' : 'LIVE ROLL ANGLE'}
+          </Text>
           <Text style={styles.angleValue}>
-            {lean > 0 ? `+${lean}°` : `${lean}°`}
+            {shownAngle > 0 ? `+${shownAngle}°` : `${shownAngle}°`}
           </Text>
         </View>
 
@@ -320,9 +327,14 @@ const CrashAlertContent: React.FC = () => {
 
 export const CrashAlertModal: React.FC = () => {
   const crash = useClusterStore((s) => s.telemetry.crash);
+  const lean = useClusterStore((s) => s.telemetry.lean);
+  const pitch = useClusterStore((s) => s.telemetry.pitch);
   const crashDismissedAt = useClusterStore((s) => s.crashDismissedAt);
 
-  const isVisible = crash === 1 && crashDismissedAt === null;
+  const tiltTriggered =
+    Math.abs(lean) >= 50 || (pitch !== null && Math.abs(pitch) >= 50);
+  const isVisible =
+    (crash === 1 || tiltTriggered) && crashDismissedAt === null;
 
   return (
     <Modal

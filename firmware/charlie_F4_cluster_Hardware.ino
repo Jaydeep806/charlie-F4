@@ -63,7 +63,7 @@ const float CHG_RISE_V = 0.15f;
 const float CHG_FALL_MARGIN_V = 0.05f;
 const unsigned long CHG_ANIM_MS = 250;
 
-const float CRASH_LEAN_DEG = 55.0f;
+const float CRASH_LEAN_DEG = 50.0f;
 const float CRASH_G_THRESHOLD = 2.8f;
 const int   CRASH_CONFIRM_SAMPLES = 5;
 
@@ -791,7 +791,7 @@ void updateSpeed(float dt) {
     float aMag = sqrtf(a[0]*a[0] + a[1]*a[1] + a[2]*a[2]);
     gForce = aMag;
 
-    if (fabsf(leanAngle) > CRASH_LEAN_DEG || aMag > CRASH_G_THRESHOLD) crashCount++;
+    if (fabsf(leanAngle) >= CRASH_LEAN_DEG || fabsf(pitchAngle) >= CRASH_LEAN_DEG || aMag > CRASH_G_THRESHOLD) crashCount++;
     else crashCount = 0;
     if (crashCount >= CRASH_CONFIRM_SAMPLES && !crashAlert) {
       crashAlert = true;
