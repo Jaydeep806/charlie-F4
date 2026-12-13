@@ -1915,13 +1915,12 @@ void handleButton() {
   }
 }
 
-void sendBleTelemetry() {
+void sendBleCoreTelemetry() {
   if (!bleConnected || pTelemChar == nullptr) return;
   bool gpsFresh;
   bool gpsSelected = getPhoneGpsStatus(gpsFresh);
   String speedSource = gpsSelected ? "GPS" : "IMU";
   bool isOverspeed = (speedLimitKmh > 0 && currentSpeed > speedLimitKmh);
-  String minVJson = (minStartupVolts < 50.0f) ? String(minStartupVolts, 1) : "null";
   String json = "{\"fuel\":" + String(fuelPct) +
                 ",\"batt\":" + String(batteryVolts, 1) +
                 ",\"battPct\":" + String(batteryPct) +
@@ -1936,8 +1935,15 @@ void sendBleTelemetry() {
                 ",\"theme\":" + String(themeIdx) +
                 ",\"muted\":" + String(buzzerMuted ? 1 : 0) +
                 ",\"mode\":" + String(uiMode) +
-                ",\"crash\":" + String(crashAlert ? 1 : 0) +
-                ",\"odo\":" + String(odoKm, 1) +
+                ",\"crash\":" + String(crashAlert ? 1 : 0) + "}";
+  pTelemChar->setValue(json.c_str());
+  pTelemChar->notify();
+}
+
+void sendBleExtTelemetry() {
+  if (!bleConnected || pTelemChar == nullptr) return;
+  String minVJson = (minStartupVolts < 50.0f) ? String(minStartupVolts, 1) : "null";
+  String json = "{\"ext\":1,\"odo\":" + String(odoKm, 1) +
                 ",\"tripA\":" + String(tripAKm, 1) +
                 ",\"tripB\":" + String(tripBKm, 1) +
                 ",\"maxSpd\":" + String(maxTripSpeed) +
@@ -1959,6 +1965,7 @@ void sendBleTelemetry() {
 
 void setupBle() {
   BLEDevice::init("VisteonCluster");
+  BLEDevice::setMTU(512);
   BLEServer *pServer = BLEDevice::createServer();
   pServer->setCallbacks(new ClusterServerCallbacks());
   BLEService *pService = pServer->createService(SERVICE_UUID);
@@ -2362,6 +2369,7 @@ void loop() {
   static int lastSentPitch = 999;
   static int lastSentSpeed = -1;
   static bool lastSentCrash = false;
+  static unsigned long lastExtBleMs = 0;
   int curLeanInt = (int)round(leanAngle);
   int curPitchInt = (int)round(pitchAngle);
   bool fastChanged = bleConnected && (
@@ -2376,6 +2384,9 @@ void loop() {
     lastSentPitch = curPitchInt;
     lastSentSpeed = currentSpeed;
     lastSentCrash = crashAlert;
-    sendBleTelemetry();
+    sendBleCoreTelemetry();
+  } else if (bleConnected && (now - lastExtBleMs >= 2000) && (now - lastBleMs >= 120)) {
+    lastExtBleMs = now;
+    sendBleExtTelemetry();
   }
 }

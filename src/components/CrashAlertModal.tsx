@@ -37,9 +37,13 @@ const CrashAlertContent: React.FC = () => {
   const [sosStatusText, setSosStatusText] = useState<string>('');
   const smsOpenedRef = useRef(false);
 
-  // Offline / local test countdown fallback when hardware isn't driving crashSec
+  const hasEmergencyTarget =
+    emergencyContactPhone.trim().length > 0 ||
+    emergencyWebhookUrl.trim().length > 0;
+
+  // Offline / local test countdown fallback when emergency contact/webhook is configured
   useEffect(() => {
-    if (crashState === 3 || (isConnected && crashSec !== null)) {
+    if (!hasEmergencyTarget || crashState === 3 || (isConnected && crashSec !== null)) {
       return;
     }
 
@@ -47,7 +51,7 @@ const CrashAlertContent: React.FC = () => {
       setLocalCountdown((prev) => (prev > 0 ? prev - 1 : 0));
     }, 1000);
     return () => clearInterval(timer);
-  }, [isConnected, crashState, crashSec]);
+  }, [hasEmergencyTarget, isConnected, crashState, crashSec]);
 
   const effectiveCountdown =
     crashState === 3
@@ -56,7 +60,9 @@ const CrashAlertContent: React.FC = () => {
       ? crashSec
       : localCountdown;
 
-  const isSosStage = crashState === 3 || effectiveCountdown <= 0;
+  const isSosStage =
+    hasEmergencyTarget && (crashState === 3 || effectiveCountdown <= 0);
+  const showCountdownMode = hasEmergencyTarget && !isSosStage;
 
   const openEmergencySms = useCallback(
     async (phone: string, body: string) => {
@@ -190,14 +196,18 @@ const CrashAlertContent: React.FC = () => {
         <Text style={styles.topPillText}>
           {isSosStage
             ? 'EMERGENCY SOS ACTIVE'
-            : 'SMART CRASH GUARD • 15S COUNTDOWN'}
+            : showCountdownMode
+            ? 'SMART CRASH GUARD • 15S COUNTDOWN'
+            : 'IMPACT / TILT DETECTED'}
         </Text>
       </View>
 
       <View style={styles.centerBlock}>
         <View style={styles.outerRing}>
           <View style={styles.iconCircle}>
-            {isSosStage ? (
+            {showCountdownMode ? (
+              <Text style={styles.countdownNumber}>{effectiveCountdown}</Text>
+            ) : (
               <Svg width={48} height={48} viewBox="0 0 24 24" fill="none">
                 <Path
                   d="M10.29 3.86L1.82 18a2 2 0 001.71 3h16.94a2 2 0 001.71-3L13.71 3.86a2 2 0 00-3.42 0z"
@@ -225,23 +235,29 @@ const CrashAlertContent: React.FC = () => {
                   strokeLinecap="round"
                 />
               </Svg>
-            ) : (
-              <Text style={styles.countdownNumber}>{effectiveCountdown}</Text>
             )}
           </View>
         </View>
 
         <Text style={styles.alertTitle}>
-          {isSosStage ? 'EMERGENCY ALERT SENT' : 'ARE YOU OK?'}
+          {isSosStage
+            ? 'EMERGENCY ALERT SENT'
+            : showCountdownMode
+            ? 'ARE YOU OK?'
+            : 'CRASH / TILT ALERT'}
         </Text>
         <Text style={styles.alertSubtitle}>
           {isSosStage
             ? sosStatusText || 'Preparing emergency location alert...'
-            : `Bike tilt/impact confirmed. Notifying ${
+            : showCountdownMode
+            ? `Bike tilt/impact confirmed. Notifying ${
                 emergencyContactName.trim() ||
                 emergencyContactPhone.trim() ||
                 'emergency contact'
-              } in ${effectiveCountdown}s unless cancelled.`}
+              } in ${effectiveCountdown}s unless cancelled.`
+            : `MPU6050 threshold exceeded on VisteonCluster. ${
+                buzzerMuted ? 'Buzzer muted.' : 'Buzzer active.'
+              }`}
         </Text>
 
         <View style={styles.angleCard}>
@@ -291,7 +307,11 @@ const CrashAlertContent: React.FC = () => {
         onPress={handleDismiss}
       >
         <Text style={styles.ackButtonText}>
-          {isSosStage ? 'DISMISS & RESET CLUSTER' : "I'M OK — CANCEL ALERT"}
+          {isSosStage
+            ? 'DISMISS & RESET CLUSTER'
+            : showCountdownMode
+            ? "I'M OK — CANCEL ALERT"
+            : 'ACKNOWLEDGE & DISMISS'}
         </Text>
       </Pressable>
     </View>

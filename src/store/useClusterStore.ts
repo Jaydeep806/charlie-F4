@@ -126,7 +126,7 @@ interface ClusterState {
   setScannedDevices: (devices: ScannedDevice[]) => void;
   clearScannedDevices: () => void;
   setScanError: (error: string | null) => void;
-  updateTelemetry: (data: Omit<TelemetryData, 'lastUpdated'>) => void;
+  updateTelemetry: (data: Partial<Omit<TelemetryData, 'lastUpdated'>>) => void;
   triggerCrashTest: () => void;
   setActiveNav: (nav: NavCommand) => void;
   setDemoRunning: (running: boolean) => void;
@@ -174,7 +174,7 @@ export const useClusterStore = create<ClusterState>((set) => ({
   buzzerMuted: false,
   activeTheme: 0,
   clusterDisplayMode: 0,
-  speedSourceMode: 'GPS',
+  speedSourceMode: 'IMU',
   liveGpsSpeedKmh: null,
   lastGpsCoords: null,
   speedLimitKmh: 0,
@@ -217,26 +217,48 @@ export const useClusterStore = create<ClusterState>((set) => ({
   updateTelemetry: (data) =>
     set((state) => ({
       telemetry: {
+        ...state.telemetry,
         ...data,
         lastUpdated: Date.now(),
       },
-      activeTheme: data.theme !== null ? data.theme : state.activeTheme,
-      buzzerMuted: data.muted !== null ? data.muted : state.buzzerMuted,
+      activeTheme:
+        data.theme !== undefined && data.theme !== null
+          ? data.theme
+          : state.activeTheme,
+      buzzerMuted:
+        data.muted !== undefined && data.muted !== null
+          ? data.muted
+          : state.buzzerMuted,
       clusterDisplayMode:
-        data.uiMode !== null ? data.uiMode : state.clusterDisplayMode,
+        data.uiMode !== undefined && data.uiMode !== null
+          ? data.uiMode
+          : state.clusterDisplayMode,
       speedSourceMode:
-        data.speedSource !== null ? data.speedSource : state.speedSourceMode,
+        data.speedSource !== undefined && data.speedSource !== null
+          ? data.speedSource
+          : state.speedSourceMode,
       speedLimitKmh:
-        data.spdLimit !== null ? data.spdLimit : state.speedLimitKmh,
-      speedUnit: data.unit !== null ? data.unit : state.speedUnit,
+        data.spdLimit !== undefined && data.spdLimit !== null
+          ? data.spdLimit
+          : state.speedLimitKmh,
+      speedUnit:
+        data.unit !== undefined && data.unit !== null
+          ? data.unit
+          : state.speedUnit,
       autoNightTheme:
-        data.autoNight !== null ? data.autoNight : state.autoNightTheme,
-      // Reset crash acknowledgment & SOS flag once hardware clears crash back to 0
+        data.autoNight !== undefined && data.autoNight !== null
+          ? data.autoNight
+          : state.autoNightTheme,
+      // Reset crash acknowledgment & SOS flag once hardware explicitly clears crash back to 0
       crashDismissedAt: data.crash === 0 ? null : state.crashDismissedAt,
       crashSosSentAt: data.crash === 0 ? null : state.crashSosSentAt,
-      dismissedLowFuel: data.fuel >= 20 ? false : state.dismissedLowFuel,
+      dismissedLowFuel:
+        data.fuel !== undefined && data.fuel >= 20
+          ? false
+          : state.dismissedLowFuel,
       dismissedLowBatt:
-        data.battPct >= 25 || data.charging === 1
+        (data.battPct !== undefined && data.battPct >= 25) ||
+        data.charging === 1
           ? false
           : state.dismissedLowBatt,
     })),

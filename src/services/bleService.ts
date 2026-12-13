@@ -16,7 +16,6 @@ import { useClusterStore } from '../store/useClusterStore';
 import {
   ClusterDisplayMode,
   ClusterThemeId,
-  CrashState,
   NavCommand,
   ScannedDevice,
   SpeedSourceMode,
@@ -126,178 +125,196 @@ function formatScanError(error: BleError): string {
   return `BLE scan error: ${msg}`;
 }
 
-function parseTelemetryPayload(
-  rawJson: string
-): Omit<TelemetryData, 'lastUpdated'> | null {
+function tryParseJsonWithTruncationRecovery(
+  cleaned: string
+): Record<string, unknown> | null {
   try {
-    // Strip trailing NUL bytes often emitted by C/ESP32 char arrays
-    const cleaned = rawJson.replace(/\0/g, '').trim();
-    if (!cleaned) {
+    const parsed = JSON.parse(cleaned) as unknown;
+    return typeof parsed === 'object' && parsed !== null
+      ? (parsed as Record<string, unknown>)
+      : null;
+  } catch {
+    if (!cleaned.startsWith('{')) {
       return null;
     }
-    const parsed = JSON.parse(cleaned) as Record<string, unknown>;
-    if (typeof parsed !== 'object' || parsed === null) {
-      return null;
-    }
-
-    const fuel =
-      typeof parsed.fuel === 'number' && Number.isFinite(parsed.fuel)
-        ? Math.max(0, Math.min(100, Math.round(parsed.fuel)))
-        : 0;
-    const batt =
-      typeof parsed.batt === 'number' && Number.isFinite(parsed.batt)
-        ? Number(parsed.batt.toFixed(2))
-        : 0;
-    const battPct =
-      typeof parsed.battPct === 'number' && Number.isFinite(parsed.battPct)
-        ? Math.max(0, Math.min(100, Math.round(parsed.battPct)))
-        : 0;
-    const lean =
-      typeof parsed.lean === 'number' && Number.isFinite(parsed.lean)
-        ? Math.max(-90, Math.min(90, Math.round(parsed.lean)))
-        : 0;
-    const rawPitch = parsed.pitch;
-    const pitch =
-      typeof rawPitch === 'number' && Number.isFinite(rawPitch)
-        ? Math.max(-90, Math.min(90, Math.round(rawPitch)))
-        : null;
-    const crash: 0 | 1 = parsed.crash === 1 ? 1 : 0;
-    const charging: 0 | 1 = parsed.charging === 1 ? 1 : 0;
-
-    const rawSpeed = parsed.speed ?? parsed.spd ?? parsed.kmh ?? parsed.vel;
-    let speed: number | null = null;
-    if (typeof rawSpeed === 'number' && Number.isFinite(rawSpeed)) {
-      speed = Math.max(0, Math.round(rawSpeed));
-    } else if (typeof rawSpeed === 'string' && rawSpeed.trim() !== '') {
-      const numericSpeed = Number(rawSpeed.trim());
-      if (Number.isFinite(numericSpeed)) {
-        speed = Math.max(0, Math.round(numericSpeed));
+    let candidate = cleaned;
+    for (let i = 0; i < 4; i += 1) {
+      const lastComma = candidate.lastIndexOf(',');
+      if (lastComma <= 1) break;
+      candidate = candidate.slice(0, lastComma);
+      try {
+        const repaired = JSON.parse(`${candidate}}`) as unknown;
+        if (typeof repaired === 'object' && repaired !== null) {
+          return repaired as Record<string, unknown>;
+        }
+      } catch {
+        // Trim one more trailing field if needed
       }
     }
-
-    const rawTheme = parsed.theme;
-    const theme: ClusterThemeId | null =
-      typeof rawTheme === 'number' &&
-      Number.isInteger(rawTheme) &&
-      rawTheme >= 0 &&
-      rawTheme <= 3
-        ? (rawTheme as ClusterThemeId)
-        : null;
-
-    let muted: boolean | null = null;
-    if (typeof parsed.muted === 'number' || typeof parsed.muted === 'boolean') {
-      muted = parsed.muted === 1 || parsed.muted === true;
-    } else if (typeof parsed.buzzer === 'number' || typeof parsed.buzzer === 'boolean') {
-      muted = parsed.buzzer === 0 || parsed.buzzer === false;
-    }
-
-    let uiMode: ClusterDisplayMode | null = null;
-    if (parsed.mode === 0 || parsed.mode === 1 || parsed.mode === 2) {
-      uiMode = parsed.mode;
-    } else if (
-      parsed.uiMode === 0 ||
-      parsed.uiMode === 1 ||
-      parsed.uiMode === 2
-    ) {
-      uiMode = parsed.uiMode;
-    }
-
-    const rawSpeedSource = parsed.speedSource;
-    const speedSource: SpeedSourceMode | null =
-      rawSpeedSource === 'GPS' || rawSpeedSource === 'IMU'
-        ? rawSpeedSource
-        : null;
-
-    const gpsFresh: boolean | null =
-      typeof parsed.gpsFresh === 'number' || typeof parsed.gpsFresh === 'boolean'
-        ? parsed.gpsFresh === 1 || parsed.gpsFresh === true
-        : null;
-
-    const spdLimit =
-      typeof parsed.spdLimit === 'number' && Number.isFinite(parsed.spdLimit)
-        ? Math.max(0, Math.min(140, Math.round(parsed.spdLimit)))
-        : null;
-
-    const overspeed =
-      parsed.overspeed === 1 || parsed.overspeed === true;
-
-    const rawCrashState = parsed.crashState;
-    const crashState: CrashState =
-      rawCrashState === 1 || rawCrashState === 2 || rawCrashState === 3
-        ? rawCrashState
-        : crash === 1
-        ? 2
-        : 0;
-
-    const crashSec =
-      typeof parsed.crashSec === 'number' && Number.isFinite(parsed.crashSec)
-        ? Math.max(0, Math.round(parsed.crashSec))
-        : null;
-
-    const numOrNull = (val: unknown, decimals = 0): number | null => {
-      if (typeof val !== 'number' || !Number.isFinite(val)) return null;
-      return decimals > 0 ? Number(val.toFixed(decimals)) : Math.round(val);
-    };
-
-    const odo = numOrNull(parsed.odo, 1);
-    const tripA = numOrNull(parsed.tripA, 1);
-    const tripB = numOrNull(parsed.tripB, 1);
-    const maxSpd = numOrNull(parsed.maxSpd);
-    const avgSpd = numOrNull(parsed.avgSpd);
-    const rideSec = numOrNull(parsed.rideSec);
-    const dte = numOrNull(parsed.dte);
-    const maxL = numOrNull(parsed.maxL);
-    const maxR = numOrNull(parsed.maxR);
-    const slope = numOrNull(parsed.slope);
-    const score = numOrNull(parsed.score);
-    const svcKm = numOrNull(parsed.svcKm);
-    const minBatt = numOrNull(parsed.minBatt, 1);
-    const battWeak = parsed.battWeak === 1 || parsed.battWeak === true;
-    const unit: SpeedUnit | null =
-      parsed.unit === 'MPH' || parsed.unit === 'KMH' ? parsed.unit : null;
-    const autoNight: boolean | null =
-      typeof parsed.autoNight === 'number' || typeof parsed.autoNight === 'boolean'
-        ? parsed.autoNight === 1 || parsed.autoNight === true
-        : null;
-
-    return {
-      fuel,
-      batt,
-      battPct,
-      charging,
-      lean,
-      pitch,
-      crash,
-      crashState,
-      crashSec,
-      speed,
-      speedSource,
-      gpsFresh,
-      spdLimit,
-      overspeed,
-      theme,
-      muted,
-      uiMode,
-      odo,
-      tripA,
-      tripB,
-      maxSpd,
-      avgSpd,
-      rideSec,
-      dte,
-      maxL,
-      maxR,
-      slope,
-      score,
-      svcKm,
-      minBatt,
-      battWeak,
-      unit,
-      autoNight,
-    };
-  } catch {
     return null;
   }
+}
+
+function parseTelemetryPayload(
+  rawJson: string
+): Partial<Omit<TelemetryData, 'lastUpdated'>> | null {
+  // Strip trailing NUL bytes often emitted by C/ESP32 char arrays
+  const cleaned = rawJson.replace(/\0/g, '').trim();
+  if (!cleaned) {
+    return null;
+  }
+  const parsed = tryParseJsonWithTruncationRecovery(cleaned);
+  if (!parsed) {
+    return null;
+  }
+
+  const out: Partial<Omit<TelemetryData, 'lastUpdated'>> = {};
+
+  if (typeof parsed.fuel === 'number' && Number.isFinite(parsed.fuel)) {
+    out.fuel = Math.max(0, Math.min(100, Math.round(parsed.fuel)));
+  }
+  if (typeof parsed.batt === 'number' && Number.isFinite(parsed.batt)) {
+    out.batt = Number(parsed.batt.toFixed(2));
+  }
+  if (typeof parsed.battPct === 'number' && Number.isFinite(parsed.battPct)) {
+    out.battPct = Math.max(0, Math.min(100, Math.round(parsed.battPct)));
+  }
+  if (typeof parsed.lean === 'number' && Number.isFinite(parsed.lean)) {
+    out.lean = Math.max(-90, Math.min(90, Math.round(parsed.lean)));
+  }
+  if (typeof parsed.pitch === 'number' && Number.isFinite(parsed.pitch)) {
+    out.pitch = Math.max(-90, Math.min(90, Math.round(parsed.pitch)));
+  }
+  if (parsed.crash === 0 || parsed.crash === 1) {
+    out.crash = parsed.crash;
+  }
+  if (parsed.charging === 0 || parsed.charging === 1) {
+    out.charging = parsed.charging;
+  }
+
+  const rawSpeed = parsed.speed ?? parsed.spd ?? parsed.kmh ?? parsed.vel;
+  if (typeof rawSpeed === 'number' && Number.isFinite(rawSpeed)) {
+    out.speed = Math.max(0, Math.round(rawSpeed));
+  } else if (typeof rawSpeed === 'string' && rawSpeed.trim() !== '') {
+    const numericSpeed = Number(rawSpeed.trim());
+    if (Number.isFinite(numericSpeed)) {
+      out.speed = Math.max(0, Math.round(numericSpeed));
+    }
+  }
+
+  if (
+    typeof parsed.theme === 'number' &&
+    Number.isInteger(parsed.theme) &&
+    parsed.theme >= 0 &&
+    parsed.theme <= 3
+  ) {
+    out.theme = parsed.theme as ClusterThemeId;
+  }
+
+  if (typeof parsed.muted === 'number' || typeof parsed.muted === 'boolean') {
+    out.muted = parsed.muted === 1 || parsed.muted === true;
+  } else if (
+    typeof parsed.buzzer === 'number' ||
+    typeof parsed.buzzer === 'boolean'
+  ) {
+    out.muted = parsed.buzzer === 0 || parsed.buzzer === false;
+  }
+
+  if (parsed.mode === 0 || parsed.mode === 1 || parsed.mode === 2) {
+    out.uiMode = parsed.mode;
+  } else if (
+    parsed.uiMode === 0 ||
+    parsed.uiMode === 1 ||
+    parsed.uiMode === 2
+  ) {
+    out.uiMode = parsed.uiMode;
+  }
+
+  if (parsed.speedSource === 'GPS' || parsed.speedSource === 'IMU') {
+    out.speedSource = parsed.speedSource;
+  }
+
+  if (
+    typeof parsed.gpsFresh === 'number' ||
+    typeof parsed.gpsFresh === 'boolean'
+  ) {
+    out.gpsFresh = parsed.gpsFresh === 1 || parsed.gpsFresh === true;
+  }
+
+  if (typeof parsed.spdLimit === 'number' && Number.isFinite(parsed.spdLimit)) {
+    out.spdLimit = Math.max(0, Math.min(140, Math.round(parsed.spdLimit)));
+  }
+
+  if (parsed.overspeed !== undefined) {
+    out.overspeed = parsed.overspeed === 1 || parsed.overspeed === true;
+  }
+
+  if (
+    parsed.crashState === 0 ||
+    parsed.crashState === 1 ||
+    parsed.crashState === 2 ||
+    parsed.crashState === 3
+  ) {
+    out.crashState = parsed.crashState;
+  } else if (out.crash !== undefined) {
+    out.crashState = out.crash === 1 ? 2 : 0;
+  }
+
+  if (typeof parsed.crashSec === 'number' && Number.isFinite(parsed.crashSec)) {
+    out.crashSec = Math.max(0, Math.round(parsed.crashSec));
+  }
+
+  const setNum = (
+    key:
+      | 'odo'
+      | 'tripA'
+      | 'tripB'
+      | 'maxSpd'
+      | 'avgSpd'
+      | 'rideSec'
+      | 'dte'
+      | 'maxL'
+      | 'maxR'
+      | 'slope'
+      | 'score'
+      | 'svcKm'
+      | 'minBatt',
+    val: unknown,
+    decimals = 0
+  ) => {
+    if (typeof val === 'number' && Number.isFinite(val)) {
+      out[key] = decimals > 0 ? Number(val.toFixed(decimals)) : Math.round(val);
+    }
+  };
+
+  setNum('odo', parsed.odo, 1);
+  setNum('tripA', parsed.tripA, 1);
+  setNum('tripB', parsed.tripB, 1);
+  setNum('maxSpd', parsed.maxSpd);
+  setNum('avgSpd', parsed.avgSpd);
+  setNum('rideSec', parsed.rideSec);
+  setNum('dte', parsed.dte);
+  setNum('maxL', parsed.maxL);
+  setNum('maxR', parsed.maxR);
+  setNum('slope', parsed.slope);
+  setNum('score', parsed.score);
+  setNum('svcKm', parsed.svcKm);
+  setNum('minBatt', parsed.minBatt, 1);
+
+  if (parsed.battWeak !== undefined) {
+    out.battWeak = parsed.battWeak === 1 || parsed.battWeak === true;
+  }
+  if (parsed.unit === 'MPH' || parsed.unit === 'KMH') {
+    out.unit = parsed.unit;
+  }
+  if (
+    typeof parsed.autoNight === 'number' ||
+    typeof parsed.autoNight === 'boolean'
+  ) {
+    out.autoNight = parsed.autoNight === 1 || parsed.autoNight === true;
+  }
+
+  return Object.keys(out).length > 0 ? out : null;
 }
 
 function handleTelemetryNotification(
@@ -735,11 +752,10 @@ export const bleService = {
       );
       store.appendLog('INFO', 'Subscribed to telemetry notifications (1 Hz).');
 
-      // Sync preferred speed source and local clock right after connecting
+      // Sync local clock right after connecting (preserve hardware's active speed source)
       const now = new Date();
       const hh = String(now.getHours()).padStart(2, '0');
       const mm = String(now.getMinutes()).padStart(2, '0');
-      void this.writeRawPayload(`SPEEDSRC|${store.speedSourceMode}`);
       void this.writeRawPayload(`TIME|${hh}:${mm}`);
 
       return { ok: true };
