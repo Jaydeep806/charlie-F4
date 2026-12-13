@@ -1600,13 +1600,19 @@ void updateBikeMode() {
     prevOverspeed = overspeed;
   }
 
-  int leanInt = (int)round(leanAngle);
-  if (leanInt != prevLeanInt) {
+  static bool prevShowingPitch = false;
+  int rollInt = (int)round(leanAngle);
+  int pitchInt = (int)round(pitchAngle);
+  bool showingPitch = (abs(pitchInt) > abs(rollInt) + 2);
+  int shownTiltInt = showingPitch ? -pitchInt : rollInt;
+  if (shownTiltInt != prevLeanInt || showingPitch != prevShowingPitch) {
     tft.fillRect(188, 214, 104, 16, TFT_BLACK);
     tft.setTextDatum(MC_DATUM);
     tft.setTextColor(T->accent, TFT_BLACK);
-    tft.drawString("TILT: " + String(leanInt) + " deg", BIKE_DIAL_CX, 222, 1);
-    prevLeanInt = leanInt;
+    String tiltLabel = showingPitch ? "PITCH: " : "TILT: ";
+    tft.drawString(tiltLabel + String(shownTiltInt) + " deg", BIKE_DIAL_CX, 222, 1);
+    prevLeanInt = shownTiltInt;
+    prevShowingPitch = showingPitch;
   }
 
   bool blinkState = (millis() / 400) % 2 == 0;
