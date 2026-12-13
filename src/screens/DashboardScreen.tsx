@@ -359,6 +359,16 @@ export const DashboardScreen: React.FC = () => {
         <RadialClusterCard
           speed={resolvedSpeed}
           speedSourceLabel={speedSourceLabel}
+          onToggleSpeedSource={
+            isConnected
+              ? () => {
+                  const current = telemetry.speedSource ?? speedSourceMode;
+                  void bleService.setSpeedSource(
+                    current === 'GPS' ? 'IMU' : 'GPS'
+                  );
+                }
+              : undefined
+          }
           unit={speedUnit}
           speedLimit={speedLimitKmh}
           overspeed={telemetry.overspeed}

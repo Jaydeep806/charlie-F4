@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Animated, Easing, StyleSheet, Text, View } from 'react-native';
+import { Animated, Easing, Pressable, StyleSheet, Text, View } from 'react-native';
 import Svg, {
   Circle,
   Defs,
@@ -26,6 +26,7 @@ const AnimatedPath = Animated.createAnimatedComponent(Path);
 interface RadialClusterCardProps {
   speed: number;
   speedSourceLabel: string;
+  onToggleSpeedSource?: () => void;
   unit?: SpeedUnit;
   speedLimit?: number;
   overspeed?: boolean;
@@ -58,6 +59,7 @@ function polarToCartesian(cx: number, cy: number, r: number, angleDeg: number) {
 export const RadialClusterCard: React.FC<RadialClusterCardProps> = ({
   speed,
   speedSourceLabel,
+  onToggleSpeedSource,
   unit = 'KMH',
   speedLimit = 0,
   overspeed = false,
@@ -261,9 +263,16 @@ export const RadialClusterCard: React.FC<RadialClusterCardProps> = ({
               </Text>
             </View>
           )}
-          <View style={styles.sourcePill}>
+          <Pressable
+            style={({ pressed }) => [
+              styles.sourcePill,
+              pressed && { opacity: 0.75 },
+            ]}
+            onPress={onToggleSpeedSource}
+            disabled={!onToggleSpeedSource}
+          >
             <Text style={styles.sourcePillText}>{speedSourceLabel}</Text>
-          </View>
+          </Pressable>
         </View>
       </View>
 

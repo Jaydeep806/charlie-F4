@@ -396,6 +396,7 @@ export const NavigationScreen: React.FC = () => {
 
     stopDemo(false);
     stopGpsNav(false);
+    void bleService.setSpeedSource('GPS');
     const myEpoch = ++gpsNavEpochRef.current;
     setIsAcquiringGps(true);
     setGpsStatusText(`Acquiring GPS & route to ${dest.shortName}...`);

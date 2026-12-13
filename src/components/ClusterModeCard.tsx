@@ -8,15 +8,33 @@ import {
 import { THEME } from '../constants/theme';
 import { bleService } from '../services/bleService';
 import { useClusterStore } from '../store/useClusterStore';
-import { ClusterDisplayMode, ClusterThemeId } from '../types/cluster';
+import {
+  ClusterDisplayMode,
+  ClusterThemeId,
+  SpeedSourceMode,
+} from '../types/cluster';
 
 export const ClusterModeCard: React.FC = () => {
   const connectionStatus = useClusterStore((s) => s.connectionStatus);
   const buzzerMuted = useClusterStore((s) => s.buzzerMuted);
   const activeTheme = useClusterStore((s) => s.activeTheme);
   const clusterDisplayMode = useClusterStore((s) => s.clusterDisplayMode);
+  const speedSourceMode = useClusterStore((s) => s.speedSourceMode);
+  const liveGpsSpeedKmh = useClusterStore((s) => s.liveGpsSpeedKmh);
+  const telemetrySpeedSource = useClusterStore((s) => s.telemetry.speedSource);
+  const gpsFresh = useClusterStore((s) => s.telemetry.gpsFresh);
 
   const isConnected = connectionStatus === 'connected';
+  const effectiveSpeedSource = telemetrySpeedSource ?? speedSourceMode;
+  const isGpsLinked =
+    isConnected && effectiveSpeedSource === 'GPS' && gpsFresh === true;
+  const speedStatusLabel = !isConnected
+    ? 'OFFLINE'
+    : effectiveSpeedSource === 'GPS'
+    ? isGpsLinked
+      ? `GPS LINKED (${liveGpsSpeedKmh ?? 0} km/h)`
+      : 'GPS WAITING FOR FIX'
+    : 'HARDWARE IMU';
 
   const handleToggleMute = () => {
     void bleService.setBuzzerMuted(!buzzerMuted);
@@ -42,6 +60,17 @@ export const ClusterModeCard: React.FC = () => {
       return;
     }
     void bleService.setClusterDisplayMode(modeId);
+  };
+
+  const handleSelectSpeedSource = (src: SpeedSourceMode) => {
+    if (!isConnected) {
+      Alert.alert(
+        'Cluster Disconnected',
+        'Connect to VisteonCluster first to switch speed source.'
+      );
+      return;
+    }
+    void bleService.setSpeedSource(src);
   };
 
   return (
@@ -197,6 +226,55 @@ export const ClusterModeCard: React.FC = () => {
                   ]}
                 >
                   {mode.label}
+                </Text>
+              </Pressable>
+            );
+          })}
+        </View>
+      </View>
+
+      <View style={styles.divider} />
+
+      {/* 4. Speed Source & GPS Link Status */}
+      <View style={styles.sectionBlock}>
+        <View style={styles.sectionHeader}>
+          <Text style={styles.sectionLabel}>SPEED SOURCE</Text>
+          <Text
+            style={[
+              styles.activeModeTag,
+              effectiveSpeedSource === 'GPS' && !isGpsLinked && isConnected
+                ? { color: THEME.colors.warning }
+                : null,
+            ]}
+          >
+            {speedStatusLabel}
+          </Text>
+        </View>
+        <View style={styles.displaySegmentBar}>
+          {(
+            [
+              { id: 'IMU' as const, label: 'Hardware IMU' },
+              { id: 'GPS' as const, label: 'Phone GPS' },
+            ] as const
+          ).map((src) => {
+            const active = effectiveSpeedSource === src.id;
+            return (
+              <Pressable
+                key={src.id}
+                style={({ pressed }) => [
+                  styles.displaySegBtn,
+                  active && styles.displaySegBtnActive,
+                  pressed && styles.pressed,
+                ]}
+                onPress={() => handleSelectSpeedSource(src.id)}
+              >
+                <Text
+                  style={[
+                    styles.displaySegText,
+                    active && styles.displaySegTextActive,
+                  ]}
+                >
+                  {src.label}
                 </Text>
               </Pressable>
             );

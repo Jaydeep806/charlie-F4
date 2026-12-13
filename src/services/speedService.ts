@@ -2,7 +2,10 @@ import * as Location from 'expo-location';
 import { useClusterStore } from '../store/useClusterStore';
 import { GeoCoords } from '../types/cluster';
 import { bleService } from './bleService';
-import { convertMetersPerSecondToKmh } from './osrmService';
+import {
+  calculateDistanceMeters,
+  convertMetersPerSecondToKmh,
+} from './osrmService';
 
 const KEEPALIVE_INTERVAL_MS = 2500;
 const MIN_SPEED_TX_INTERVAL_MS = 900;
@@ -13,6 +16,7 @@ let streamEpoch = 0;
 let lastSpeedSent: number | null = null;
 let lastSpeedTxMs = 0;
 let permissionPromptedForSession = false;
+let prevFix: { lat: number; lon: number; ts: number } | null = null;
 
 function stopStreaming() {
   streamEpoch += 1;
@@ -26,13 +30,15 @@ function stopStreaming() {
   }
   lastSpeedSent = null;
   lastSpeedTxMs = 0;
+  prevFix = null;
 }
 
 function maybeSendSpeed(kmh: number, force = false) {
   const store = useClusterStore.getState();
   if (
     store.connectionStatus !== 'connected' ||
-    store.speedSourceMode !== 'GPS'
+    store.speedSourceMode !== 'GPS' ||
+    store.isDemoRunning
   ) {
     return;
   }
@@ -52,6 +58,38 @@ function maybeSendSpeed(kmh: number, force = false) {
   lastSpeedSent = clamped;
   lastSpeedTxMs = now;
   void bleService.sendSpeed(clamped);
+}
+
+function resolveGpsSpeedKmh(loc: Location.LocationObject): number {
+  const nativeKmh = convertMetersPerSecondToKmh(loc.coords.speed);
+  const nowMs = loc.timestamp || Date.now();
+  const curLat = loc.coords.latitude;
+  const curLon = loc.coords.longitude;
+
+  let resolved = nativeKmh;
+
+  if (resolved === null && prevFix) {
+    const dtSec = (nowMs - prevFix.ts) / 1000;
+    if (dtSec >= 0.4 && dtSec <= 10) {
+      const distM = calculateDistanceMeters(
+        prevFix.lat,
+        prevFix.lon,
+        curLat,
+        curLon
+      );
+      if (distM >= 1.5) {
+        const estKmh = Math.round((distM / dtSec) * 3.6);
+        if (estKmh <= 140) {
+          resolved = estKmh;
+        }
+      } else {
+        resolved = 0;
+      }
+    }
+  }
+
+  prevFix = { lat: curLat, lon: curLon, ts: nowMs };
+  return resolved ?? 0;
 }
 
 async function startStreaming() {
@@ -80,6 +118,11 @@ async function startStreaming() {
       const initial = await Location.getLastKnownPositionAsync();
       if (initial && myEpoch === streamEpoch) {
         const kmh = convertMetersPerSecondToKmh(initial.coords.speed) ?? 0;
+        prevFix = {
+          lat: initial.coords.latitude,
+          lon: initial.coords.longitude,
+          ts: initial.timestamp || Date.now(),
+        };
         const store = useClusterStore.getState();
         store.setLiveGpsSpeedKmh(kmh);
         store.setLastGpsCoords({
@@ -107,7 +150,7 @@ async function startStreaming() {
         if (myEpoch !== streamEpoch) {
           return;
         }
-        const kmh = convertMetersPerSecondToKmh(loc.coords.speed) ?? 0;
+        const kmh = resolveGpsSpeedKmh(loc);
         const store = useClusterStore.getState();
         store.setLiveGpsSpeedKmh(kmh);
         store.setLastGpsCoords({
